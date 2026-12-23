@@ -42,13 +42,15 @@ pub const VOLATILITY_BAND_PERIOD_BOUNDS: (usize, usize) = (2, 14);
 pub const VOLUME_MULTIPLIER_BOUNDS: (f64, f64) = (0.9, 1.5);
 pub const MIN_REL_VOLUME_BOUNDS: (f64, f64) = (0.1, 2.0);
 
-/// Direction is retained as an explicit model invariant while the long and
-/// short applications migrate their shared callers to direction-specific
-/// projects. It is not an entry trigger.
+/// Trade direction. Strategy configurations must always be `Combined`
+/// (long + short); `Long` and `Short` are reserved for per-position and
+/// per-trade side snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TradeDirection {
     #[default]
+    #[serde(alias = "both")]
+    Combined,
     Long,
     Short,
 }
@@ -225,7 +227,7 @@ impl Default for StrategyParams {
         Self {
             entry_family: default_entry_family(),
             exit_model: default_exit_model(),
-            direction: TradeDirection::Long,
+            direction: TradeDirection::Combined,
             stop_loss_pct: 0.02,
             take_profit_pct: 0.03,
             trailing_activation_pct: default_trailing_activation(),
@@ -252,6 +254,11 @@ impl StrategyParams {
     /// never repairs or clamps data: persisted/API state must already be a
     /// member of the typed search space before it can reach a paper runner.
     pub fn validate_for_execution(&self) -> Result<(), String> {
+        if self.direction != TradeDirection::Combined {
+            return Err(
+                "single-direction strategy is forbidden; direction must be combined".into(),
+            );
+        }
         let floats = [
             ("stop_loss_pct", self.stop_loss_pct),
             ("take_profit_pct", self.take_profit_pct),
@@ -969,7 +976,7 @@ pub struct AlternativeGridParams {
 impl Default for AlternativeGridParams {
     fn default() -> Self {
         Self {
-            direction: TradeDirection::Long,
+            direction: TradeDirection::Combined,
             allocation: None,
             safety_ema_fast: 5,
             safety_ema_slow: 12,
@@ -1067,11 +1074,34 @@ where
 
 impl AlternativeGridParams {
     pub fn validate(&self) -> Result<(), String> {
+        if self.direction != TradeDirection::Combined {
+            return Err(
+                "single-direction alternative strategy is forbidden; direction must be combined"
+                    .into(),
+            );
+        }
+        if self.entries.is_empty() {
+            return Err("alternative strategy must define at least one entry".into());
+        }
+        if self.safety_ema_fast == 0 || self.safety_ema_slow <= self.safety_ema_fast {
+            return Err(format!(
+                "invalid safety EMA bounds: fast={} slow={}",
+                self.safety_ema_fast, self.safety_ema_slow
+            ));
+        }
+        if self.levels == 0 {
+            return Err("alternative strategy levels must be greater than zero".into());
+        }
+        if let Some(alloc) = self.allocation {
+            if !alloc.is_finite() || alloc <= 0.0 || alloc > 1.0 {
+                return Err(format!("invalid alternative strategy allocation: {alloc}"));
+            }
+        }
         Ok(())
     }
 
     pub fn validate_for_promotion(&self) -> Result<(), String> {
-        Ok(())
+        self.validate()
     }
 }
 

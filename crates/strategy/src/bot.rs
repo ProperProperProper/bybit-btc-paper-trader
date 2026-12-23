@@ -109,8 +109,6 @@ fn can_act_on_completed_bar(last_traded_bar_time: Option<i64>, completed_bar_tim
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaperDirectionMode {
     Neutral,
-    Long,
-    Short,
     Both,
 }
 
@@ -132,11 +130,11 @@ impl PaperDirectionMode {
         // `evaluate_signals`, exactly as the backtester does.  Grid regime and
         // cross fields are telemetry/legacy compatibility fields only; they
         // must never gate an entry (nor synthesize one).
-        matches!(self, Self::Long | Self::Both) && signal.long_signal
+        matches!(self, Self::Both) && signal.long_signal
     }
 
     fn allows_short_entry(self, signal: &crate::model::StrategySignal) -> bool {
-        matches!(self, Self::Short | Self::Both) && signal.short_signal
+        matches!(self, Self::Both) && signal.short_signal
     }
 }
 
@@ -1685,7 +1683,20 @@ impl PaperTradingBot {
         self.active_symbol = tr_data::BYBIT_SYMBOL.to_string();
         self.active_interval = normalize_strategy_interval(state.active_interval);
         self.active_params = state.active_params;
-        self.active_alternative_params = state.active_alternative_params;
+        self.active_alternative_params = state
+            .active_alternative_params
+            .filter(|alt| alt.validate_for_promotion().is_ok());
+        // Hard rule: never restore a single-direction strategy config.
+        if self.active_params.direction != TradeDirection::Combined {
+            self.active_params.direction = TradeDirection::Combined;
+        }
+        if self.active_alternative_params.is_none() {
+            if let Some(fallback) = load_fallback_combined_strategy_from_disk(&self.config_root) {
+                self.active_interval = normalize_strategy_interval(fallback.interval);
+                self.active_params = fallback.params;
+                self.active_alternative_params = fallback.alternative_params;
+            }
+        }
         self.campaign_replay_origin_ts = state.campaign_replay_origin_ts;
         self.campaign_replay_activation_ts = state.campaign_replay_activation_ts;
         self.staged_evidence_hash = state.staged_evidence_hash;
@@ -1958,41 +1969,85 @@ impl PaperTradingBot {
             self.sync_active_projections();
             return Ok(());
         }
-        // A live position owns its entry snapshot, so do not hot-swap the
-        // active strategy underneath it during a restart.  Once flat, the
-        // persisted paper config is authoritative only when it contains the
-        // exact AlternativeGridParams produced by staged JEPA. Legacy SQLite
-        // winners and legacy paper configs are audit data, never an entry
-        // strategy.
-        let strat = load_symbol_strategy(&self.config_root, &self.active_symbol)?;
-        if !self.matches_campaign(&strat) {
-            self.campaign_account = None;
-        }
-        if let Some(alternative_params) = strat.alternative_params {
-            strat.params.validate_for_execution().map_err(|error| {
-                anyhow::anyhow!("persisted strategy parameters rejected: {error}")
-            })?;
+        // Snapshot any currently active valid combined Long+Short strategy (Tier 2)
+        // before reloading from disk so a missing/invalid paper.json never wipes it.
+        let prev_valid_combined = self
+            .active_alternative_params
+            .as_ref()
+            .filter(|alt| alt.validate_for_promotion().is_ok())
+            .filter(|_| self.active_params.validate_for_execution().is_ok())
+            .map(|alt| {
+                (
+                    self.active_interval,
+                    self.active_params.clone(),
+                    alt.clone(),
+                    self.campaign_replay_origin_ts,
+                    self.campaign_replay_activation_ts,
+                    self.staged_evidence_hash.clone(),
+                )
+            });
+
+        // Tier 1: Load combined Long+Short strategy from paper.json.
+        let loaded_tier1 = load_symbol_strategy(&self.config_root, &self.active_symbol)
+            .ok()
+            .and_then(|strat| {
+                let alt = strat.alternative_params.as_ref()?;
+                strat.params.validate_for_execution().ok()?;
+                alt.validate_for_promotion().ok()?;
+                Some(strat)
+            });
+
+        if let Some(strat) = loaded_tier1 {
+            if !self.matches_campaign(&strat) {
+                self.campaign_account = None;
+            }
             self.active_interval = normalize_strategy_interval(strat.interval);
             self.active_params = strat.params;
-            if let Err(error) = alternative_params.validate_for_promotion() {
-                self.active_alternative_params = None;
-                self.status_message =
-                    format!("PAPER PAUSED: active JEPA candidate rejected: {error}");
-            } else {
-                self.active_alternative_params = Some(alternative_params);
-            }
+            self.active_alternative_params = strat.alternative_params;
             self.campaign_replay_origin_ts = strat.campaign_replay_origin_ts;
             self.campaign_replay_activation_ts = strat.campaign_replay_activation_ts;
             self.staged_evidence_hash = strat.staged_evidence_hash.clone();
+        } else if let Some((iv, params, alt, origin_ts, act_ts, hash)) = prev_valid_combined {
+            // Tier 2: Preserve the most recent valid combined Long+Short strategy.
+            tracing::warn!(
+                "paper.json missing or non-combined; preserving active combined Long+Short strategy (Tier 2 fallback)"
+            );
+            self.active_interval = iv;
+            self.active_params = params;
+            self.active_alternative_params = Some(alt);
+            self.campaign_replay_origin_ts = origin_ts;
+            self.campaign_replay_activation_ts = act_ts;
+            self.staged_evidence_hash = hash;
+        } else if let Some(fallback) = load_fallback_combined_strategy_from_disk(&self.config_root)
+        {
+            // Tier 3: Pick a profitable combined Long+Short strategy from backtesting artifacts.
+            tracing::info!(
+                "Loaded profitable combined Long+Short fallback strategy run_id={} score={:.3} (Tier 3 fallback)",
+                fallback.run_id,
+                fallback.score
+            );
+            self.active_interval = normalize_strategy_interval(fallback.interval);
+            self.active_params = fallback.params.clone();
+            self.active_alternative_params = fallback.alternative_params.clone();
+            self.campaign_replay_origin_ts = None;
+            self.campaign_replay_activation_ts = None;
+            self.staged_evidence_hash = None;
+            let persisted = SymbolPaperConfig {
+                symbol: self.active_symbol.clone(),
+                interval: self.active_interval,
+                mode: "PAPER".to_string(),
+                params: self.active_params.clone(),
+                alternative_params: self.active_alternative_params.clone(),
+                campaign_replay_origin_ts: None,
+                campaign_replay_activation_ts: None,
+                staged_evidence_hash: None,
+                run_id: fallback.run_id.clone(),
+                updated_at: chrono::Utc::now().to_rfc3339(),
+            };
+            let _ = save_symbol_strategy(&self.config_root, &persisted);
         } else {
-            strat.params.validate_for_execution().map_err(|error| {
-                anyhow::anyhow!("persisted strategy parameters rejected: {error}")
-            })?;
-            // Keep the legacy projection visible for diagnostics, but make
-            // the executable strategy empty. The paper loop requires the
-            // exact JEPA representation before it can create a new entry.
-            self.active_interval = normalize_strategy_interval(strat.interval);
-            self.active_params = strat.params;
+            // No valid combined strategy available yet; keep Combined direction and wait for backtester.
+            self.active_params.direction = TradeDirection::Combined;
             self.active_alternative_params = None;
             self.campaign_replay_origin_ts = None;
             self.campaign_replay_activation_ts = None;
@@ -4096,8 +4151,7 @@ impl PaperTradingBot {
                 }
                 let entry_params = &pending.params;
                 let entry_signal = Some(&pending.signal);
-                let is_short_mode = (pending.signal.short_signal && !pending.signal.long_signal)
-                    || matches!(direction_mode, PaperDirectionMode::Short);
+                let is_short_mode = pending.signal.short_signal && !pending.signal.long_signal;
                 let bar_time = entry_signal.map(|s| s.bar_time).unwrap_or(0);
                 let already_traded_bar = !can_act_on_completed_bar(
                     self.last_traded_bar_time.get(&sym).copied(),
@@ -4513,6 +4567,21 @@ impl PaperTradingBot {
                             self.active_interval = normalize_strategy_interval(candidate.interval);
                             self.active_params = candidate.params.clone();
                             self.active_alternative_params = candidate.alternative_params.clone();
+                            let persisted = SymbolPaperConfig {
+                                symbol: self.active_symbol.clone(),
+                                interval: self.active_interval,
+                                mode: "PAPER".to_string(),
+                                params: self.active_params.clone(),
+                                alternative_params: self.active_alternative_params.clone(),
+                                campaign_replay_origin_ts: self.campaign_replay_origin_ts,
+                                campaign_replay_activation_ts: self.campaign_replay_activation_ts,
+                                staged_evidence_hash: self.staged_evidence_hash.clone(),
+                                run_id: candidate.run_id.clone(),
+                                updated_at: chrono::Utc::now().to_rfc3339(),
+                            };
+                            if let Err(e) = save_symbol_strategy(&self.config_root, &persisted) {
+                                tracing::warn!("Failed to persist hot-loaded combined strategy to paper.json: {e:#}");
+                            }
                         }
                         self.cached_backtester_winner = Some(candidate);
                     }
@@ -4685,6 +4754,115 @@ async fn fetch_backtester_signal() -> Option<StrategySignal> {
     })
 }
 
+fn parse_combined_backtester_payload(
+    payload: &serde_json::Value,
+    require_positive_return: bool,
+) -> Option<BacktesterWinner> {
+    // Hard rule: never promote a backtester result unless a combined long+short
+    // strategy is present with BOTH long_params AND short_params.
+    let combined = payload.get("combined_long_short").filter(|v| !v.is_null())?;
+    let result = combined.get("result")?;
+    let total_return_pct = result
+        .get("total_return_pct")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    if !total_return_pct.is_finite() || (require_positive_return && total_return_pct <= 0.0) {
+        return None;
+    }
+    let mut long_alt: AlternativeGridParams =
+        serde_json::from_value(combined.get("long_params")?.clone()).ok()?;
+    let mut short_alt: AlternativeGridParams =
+        serde_json::from_value(combined.get("short_params")?.clone()).ok()?;
+    long_alt.direction = TradeDirection::Combined;
+    short_alt.direction = TradeDirection::Combined;
+    long_alt.validate_for_promotion().ok()?;
+    short_alt.validate_for_promotion().ok()?;
+
+    let interval = result
+        .get("interval")
+        .and_then(|v| v.as_u64())
+        .map(|v| normalize_strategy_interval(v as usize))
+        .unwrap_or(STRATEGY_INTERVALS[0]);
+    let mut params: StrategyParams = result
+        .get("params")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    params.direction = TradeDirection::Combined;
+    params = params.validated_for_entry();
+    params.validate_for_execution().ok()?;
+
+    let run_id = payload
+        .get("run_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let max_dd = result
+        .get("max_drawdown")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0)
+        .abs()
+        .max(1.0);
+    let score = total_return_pct / max_dd;
+    Some(BacktesterWinner {
+        run_id,
+        score,
+        interval,
+        params,
+        alternative_params: Some(long_alt),
+    })
+}
+
+fn load_fallback_combined_strategy_from_disk(
+    config_root: &std::path::Path,
+) -> Option<BacktesterWinner> {
+    let mut best: Option<BacktesterWinner> = None;
+
+    // 1. Scan research/staged-backtest-*.json (newest first).
+    let research_dir = config_root.join("research");
+    if let Ok(entries) = std::fs::read_dir(&research_dir) {
+        let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                let name = path.file_name()?.to_str()?;
+                if name.starts_with("staged-backtest-") && name.ends_with(".json") {
+                    let mtime = entry.metadata().ok()?.modified().ok()?;
+                    Some((mtime, path))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, path) in files.into_iter().take(25) {
+            if let Ok(raw) = std::fs::read_to_string(&path)
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                && let Some(candidate) = parse_combined_backtester_payload(&v, true)
+            {
+                if best.as_ref().is_none_or(|cur| candidate.score > cur.score) {
+                    best = Some(candidate);
+                }
+            }
+        }
+    }
+
+    // 2. Scan config/backtest_history.jsonl if present.
+    let history_path = config_root.join("config").join("backtest_history.jsonl");
+    if let Ok(raw) = std::fs::read_to_string(&history_path) {
+        for line in raw.lines().rev().take(100) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
+                && let Some(candidate) = parse_combined_backtester_payload(&v, true)
+            {
+                if best.as_ref().is_none_or(|cur| candidate.score > cur.score) {
+                    best = Some(candidate);
+                }
+            }
+        }
+    }
+
+    best
+}
+
 async fn fetch_backtester_winner() -> Option<BacktesterWinner> {
     let url = std::env::var("BACKTESTER_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:8788/results".to_string());
@@ -4702,49 +4880,5 @@ async fn fetch_backtester_winner() -> Option<BacktesterWinner> {
         .json()
         .await
         .ok()?;
-    // Hard rule: never promote a backtester result unless a combined long+short
-    // strategy is present in the report, and read alternative_params directly
-    // from combined_long_short rather than single-leg parameter_refinements.
-    let combined = payload.get("combined_long_short").filter(|v| !v.is_null())?;
-    let result = combined.get("result")?;
-    let interval = result
-        .get("interval")
-        .and_then(|v| v.as_u64())
-        .map(|v| normalize_strategy_interval(v as usize))
-        .unwrap_or(STRATEGY_INTERVALS[0]);
-    let params: StrategyParams = result
-        .get("params")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
-    let alternative_params = combined
-        .get("long_params")
-        .or_else(|| combined.get("short_params"))
-        .and_then(|v| serde_json::from_value::<AlternativeGridParams>(v.clone()).ok());
-    let run_id = payload
-        .get("run_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
-    let total_return_pct = result
-        .get("total_return_pct")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
-    let max_dd = result
-        .get("max_drawdown")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0)
-        .abs()
-        .max(1.0);
-    let score = if total_return_pct.is_finite() {
-        total_return_pct / max_dd
-    } else {
-        f64::NEG_INFINITY
-    };
-    Some(BacktesterWinner {
-        run_id,
-        score,
-        interval,
-        params,
-        alternative_params,
-    })
+    parse_combined_backtester_payload(&payload, false)
 }

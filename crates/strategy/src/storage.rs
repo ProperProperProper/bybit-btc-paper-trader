@@ -969,8 +969,11 @@ pub fn save_unified_strategy_pair(
     source: &str,
 ) -> Result<()> {
     anyhow::ensure!(
-        long_result.params.direction == crate::model::TradeDirection::Long,
-        "refusing promotion record without a long-direction result"
+        matches!(
+            long_result.params.direction,
+            crate::model::TradeDirection::Long | crate::model::TradeDirection::Combined
+        ),
+        "refusing promotion record without a long/combined-direction result"
     );
     anyhow::ensure!(
         long_result.params == *long_params,
@@ -1130,7 +1133,10 @@ pub fn load_latest_unified_promoted_with_created_at(
             continue;
         };
         if interval == 30
-            && params.direction == crate::model::TradeDirection::Long
+            && matches!(
+                params.direction,
+                crate::model::TradeDirection::Long | crate::model::TradeDirection::Combined
+            )
             && long.params == params
             && [&long, &combined]
                 .iter()
@@ -1557,27 +1563,20 @@ pub fn load_symbol_strategy(root: &Path, symbol: &str) -> Result<SymbolPaperConf
         config.symbol = tr_data::BYBIT_SYMBOL.to_string();
         config.mode = "PAPER".to_string();
         config.interval = STRATEGY_INTERVALS[0];
-        // Long-only storage rule: discard any legacy short parameters and
-        // rewrite only when the canonical content actually changed.
-        if config != original
-            || serde_json::from_str::<serde_json::Value>(&content)
-                .ok()
-                .and_then(|value| value.get("short_params").cloned())
-                .is_some()
-        {
+        if config != original {
             let _ = save_symbol_strategy(root, &config);
         }
         Ok(config)
     } else {
-        let long_params = StrategyParams {
-            direction: crate::model::TradeDirection::Long,
+        let combined_params = StrategyParams {
+            direction: crate::model::TradeDirection::Combined,
             ..StrategyParams::default()
         };
         Ok(SymbolPaperConfig {
             symbol: tr_data::BYBIT_SYMBOL.to_string(),
             interval: STRATEGY_INTERVALS[0],
             mode: "PAPER".to_string(),
-            params: long_params,
+            params: combined_params,
             alternative_params: None,
             campaign_replay_origin_ts: None,
             campaign_replay_activation_ts: None,
@@ -1597,11 +1596,7 @@ pub fn save_symbol_strategy(root: &Path, config: &SymbolPaperConfig) -> Result<(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut value = serde_json::to_value(&canonical)?;
-    if let Some(object) = value.as_object_mut() {
-        object.remove("short_params");
-    }
-    let content = serde_json::to_string_pretty(&value)?;
+    let content = serde_json::to_string_pretty(&canonical)?;
     if std::fs::read_to_string(&path).ok().as_deref() != Some(content.as_str()) {
         atomic_write(&path, content.as_bytes())?;
     }

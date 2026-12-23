@@ -147,16 +147,16 @@ impl PaperOrderEngine {
         // only validate exchange lot sizing; they never create a runner leg.
         let tp_qty = (qty / QTY_STEP).floor() * QTY_STEP;
         let stop = tick(match direction {
-            TradeDirection::Long => entry - 1.5 * atr,
+            TradeDirection::Long | TradeDirection::Combined => entry - 1.5 * atr,
             TradeDirection::Short => entry + 1.5 * atr,
         });
         let target = tick(match take_profit_pct {
             Some(pct) if pct.is_finite() && pct > 0.0 => match direction {
-                TradeDirection::Long => entry * (1.0 + pct),
+                TradeDirection::Long | TradeDirection::Combined => entry * (1.0 + pct),
                 TradeDirection::Short => entry * (1.0 - pct),
             },
             _ => match direction {
-                TradeDirection::Long => entry + 1.5 * atr,
+                TradeDirection::Long | TradeDirection::Combined => entry + 1.5 * atr,
                 TradeDirection::Short => entry - 1.5 * atr,
             },
         });
@@ -515,7 +515,7 @@ pub fn exit_fill_accounting_signed(
         0.0
     };
     let gross = match direction {
-        TradeDirection::Long => (exit_price - entry_price) * qty,
+        TradeDirection::Long | TradeDirection::Combined => (exit_price - entry_price) * qty,
         TradeDirection::Short => (entry_price - exit_price) * qty,
     };
     let costs = entry_fee + exit_fee;
@@ -585,10 +585,15 @@ impl RiskTracker {
 
         if self.params.stop_loss_pct.is_finite() && self.entry_atr > 0.0 {
             let stop = match self.direction {
-                TradeDirection::Long => round_tick(self.entry_price - 1.5 * self.entry_atr),
+                TradeDirection::Long | TradeDirection::Combined => {
+                    round_tick(self.entry_price - 1.5 * self.entry_atr)
+                }
                 TradeDirection::Short => round_tick(self.entry_price + 1.5 * self.entry_atr),
             };
-            if (self.direction == TradeDirection::Long && current_price <= stop)
+            if (matches!(
+                self.direction,
+                TradeDirection::Long | TradeDirection::Combined
+            ) && current_price <= stop)
                 || (self.direction == TradeDirection::Short && current_price >= stop)
             {
                 return Some("STOP_LOSS");
@@ -597,14 +602,17 @@ impl RiskTracker {
 
         if self.params.take_profit_pct.is_finite() && self.params.take_profit_pct > 0.0 {
             let target = match self.direction {
-                TradeDirection::Long => {
+                TradeDirection::Long | TradeDirection::Combined => {
                     round_tick(self.entry_price * (1.0 + self.params.take_profit_pct))
                 }
                 TradeDirection::Short => {
                     round_tick(self.entry_price * (1.0 - self.params.take_profit_pct))
                 }
             };
-            if (self.direction == TradeDirection::Long && current_price >= target)
+            if (matches!(
+                self.direction,
+                TradeDirection::Long | TradeDirection::Combined
+            ) && current_price >= target)
                 || (self.direction == TradeDirection::Short && current_price <= target)
             {
                 return Some("TAKE_PROFIT");
@@ -619,7 +627,7 @@ impl RiskTracker {
             return;
         }
         self.peak_price = match self.direction {
-            TradeDirection::Long => self.peak_price.max(price),
+            TradeDirection::Long | TradeDirection::Combined => self.peak_price.max(price),
             TradeDirection::Short => self.peak_price.min(price),
         };
     }
@@ -631,11 +639,13 @@ impl RiskTracker {
     pub fn executable_exit_price(&self, reason: &str, trigger_price: f64) -> f64 {
         match reason {
             "STOP_LOSS" => match self.direction {
-                TradeDirection::Long => round_tick(self.entry_price - 1.5 * self.entry_atr),
+                TradeDirection::Long | TradeDirection::Combined => {
+                    round_tick(self.entry_price - 1.5 * self.entry_atr)
+                }
                 TradeDirection::Short => round_tick(self.entry_price + 1.5 * self.entry_atr),
             },
             "TAKE_PROFIT" => match self.direction {
-                TradeDirection::Long => {
+                TradeDirection::Long | TradeDirection::Combined => {
                     round_tick(self.entry_price * (1.0 + self.params.take_profit_pct))
                 }
                 TradeDirection::Short => {

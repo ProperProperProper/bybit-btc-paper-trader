@@ -596,7 +596,9 @@ impl PaperTradingRunner {
                                             tracing::info!("Unattended Runner: Promoted winner for {} ({}m)", symbol, interval);
                                         }
                                     }
-                                    BotCommand::SetParams(params) => {
+                                    BotCommand::SetParams(mut params) => {
+                                        // Hard rule: active strategy parameters must always be combined long+short.
+                                        params.direction = crate::model::TradeDirection::Combined;
                                         bot.active_params = params;
                                         if let Err(e) = bot.persist_state() {
                                             tracing::error!("Failed to persist paper parameters: {e:#}");

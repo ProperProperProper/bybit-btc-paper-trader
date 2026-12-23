@@ -1,0 +1,174 @@
+//! Lightweight JEPA-style latent-embedding market regime & anomaly detector.
+//!
+//! Strictly informational: surfaces `regime`, `anomaly_alert`, and
+//! `prediction_error` for the dashboard without gating or sizing any trades.
+
+use serde::{Deserialize, Serialize};
+use tr_core::bar::Bar;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct JepaRegimeSnapshot {
+    pub regime: String,
+    pub anomaly_alert: bool,
+    pub prediction_error: f64,
+}
+
+impl Default for JepaRegimeSnapshot {
+    fn default() -> Self {
+        Self {
+            regime: "Unknown".to_string(),
+            anomaly_alert: false,
+            prediction_error: 0.0,
+        }
+    }
+}
+
+/// Evaluates market regime and latent prediction-error anomaly from closed bars.
+/// Returns `None` if fewer than 16 bars are available.
+pub fn evaluate_jepa_regime(bars: &[Bar]) -> Option<JepaRegimeSnapshot> {
+    const MIN_BARS: usize = 16;
+    const WINDOW: usize = 48;
+    const EFF_LOOKBACK: usize = 12;
+
+    if bars.len() < MIN_BARS {
+        return None;
+    }
+
+    let slice = if bars.len() > WINDOW {
+        &bars[bars.len() - WINDOW..]
+    } else {
+        bars
+    };
+
+    let n: usize = slice.len();
+    let mut returns = Vec::with_capacity(n.saturating_sub(1));
+    let mut log_vols = Vec::with_capacity(n);
+
+    for (i, bar) in slice.iter().enumerate() {
+        log_vols.push((bar.volume.max(0.0) + 1.0).ln());
+        if i > 0 {
+            let prev = slice[i - 1].close;
+            let curr = bar.close;
+            let r = if prev > 0.0 && curr > 0.0 {
+                (curr / prev).ln()
+            } else {
+                0.0
+            };
+            returns.push(r);
+        }
+    }
+
+    let vol_mean = mean(&log_vols);
+    let vol_std = std_dev(&log_vols, vol_mean).max(1e-6);
+
+    // Fixed deterministic encoder matrix (4x4) mapping normalized features
+    // [ret_z, vol_local, efficiency, volume_z] -> 4D latent embedding.
+    const W_ENC: [[f64; 4]; 4] = [
+        [0.65, 0.25, 0.55, 0.15],
+        [-0.35, 0.70, -0.25, 0.40],
+        [0.45, -0.30, 0.65, -0.20],
+        [0.15, 0.50, -0.35, 0.70],
+    ];
+
+    let mut prev_z: Option<[f64; 4]> = None;
+    let mut z_ema = [0.0_f64; 4];
+    let mut errors = Vec::with_capacity(returns.len());
+    let mut last_eff = 0.0;
+    let mut last_net_ret = 0.0;
+    let mut last_local_vol = 0.0;
+
+    for i in 1..n {
+        let r = returns[i - 1];
+        let start = i.saturating_sub(EFF_LOOKBACK);
+        let window_rets = &returns[start..i];
+        let r_mean = mean(window_rets);
+        let local_vol = std_dev(window_rets, r_mean).max(1e-6);
+        let ret_z = (r / local_vol).clamp(-4.0, 4.0);
+
+        let net_move = slice[i].close - slice[start].close;
+        let path_len: f64 = (start + 1..=i)
+            .map(|k| (slice[k].close - slice[k - 1].close).abs())
+            .sum();
+        let eff = if path_len > 1e-12 {
+            (net_move.abs() / path_len).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let vol_z = ((log_vols[i] - vol_mean) / vol_std).clamp(-4.0, 4.0);
+        let x = [
+            ret_z / 2.0,
+            (local_vol * 100.0).clamp(0.0, 4.0) / 2.0,
+            eff * 2.0 - 1.0,
+            vol_z / 2.0,
+        ];
+
+        let mut z = [0.0_f64; 4];
+        for (row, w_row) in W_ENC.iter().enumerate() {
+            let dot: f64 = w_row.iter().zip(x.iter()).map(|(w, v)| w * v).sum();
+            z[row] = dot.tanh();
+        }
+
+        if let Some(pz) = prev_z {
+            // Predictor: damped persistence toward EMA latent state
+            let mut z_hat = [0.0_f64; 4];
+            for d in 0..4 {
+                z_hat[d] = 0.65 * pz[d] + 0.35 * z_ema[d];
+            }
+            let err: f64 = z
+                .iter()
+                .zip(z_hat.iter())
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f64>()
+                .sqrt();
+            errors.push(err);
+        }
+
+        for d in 0..4 {
+            z_ema[d] = 0.25 * z[d] + 0.75 * z_ema[d];
+        }
+        prev_z = Some(z);
+        last_eff = eff;
+        last_net_ret = net_move;
+        last_local_vol = local_vol;
+    }
+
+    let last_err = *errors.last().unwrap_or(&0.0);
+    let err_mean = mean(&errors);
+    let err_std = std_dev(&errors, err_mean);
+    let anomaly_threshold = (err_mean + 2.0 * err_std).max(0.45);
+    let anomaly_alert = errors.len() >= 8 && last_err > anomaly_threshold;
+
+    let regime = if last_eff >= 0.35 {
+        if last_net_ret >= 0.0 {
+            "Trending Up"
+        } else {
+            "Trending Down"
+        }
+    } else if last_local_vol > 0.012 {
+        "High-Vol Chop"
+    } else {
+        "Mean-Reverting"
+    };
+
+    Some(JepaRegimeSnapshot {
+        regime: regime.to_string(),
+        anomaly_alert,
+        prediction_error: (last_err * 1000.0).round() / 1000.0,
+    })
+}
+
+fn mean(xs: &[f64]) -> f64 {
+    if xs.is_empty() {
+        return 0.0;
+    }
+    xs.iter().sum::<f64>() / xs.len() as f64
+}
+
+fn std_dev(xs: &[f64], m: f64) -> f64 {
+    if xs.len() < 2 {
+        return 0.0;
+    }
+    let var = xs.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (xs.len() - 1) as f64;
+    var.sqrt()
+}

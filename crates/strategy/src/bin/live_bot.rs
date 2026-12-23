@@ -1181,3 +1181,70 @@ fn main() {
         std::thread::sleep(Duration::from_secs(cfg.tick_secs));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tr_strategy::model::{PaperPosition, StrategyParams, TradeDirection, TradeStrategySnapshot};
+
+    fn make_snapshot_with_position(direction: TradeDirection, qty: f64) -> tr_strategy::BotSnapshot {
+        let tmp = std::env::temp_dir().join(format!(
+            "live-bot-test-{}-{:?}",
+            std::process::id(),
+            direction
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let bot = tr_strategy::PaperTradingBot::new(tmp.clone());
+        let mut snap = tr_strategy::BotSnapshot::from_bot(&bot, 1, 1);
+        let _ = std::fs::remove_dir_all(&tmp);
+        snap.mark_price = Some(70_000.0);
+        let mut params = StrategyParams::default();
+        params.direction = direction;
+        snap.positions.insert(
+            BYBIT_SYMBOL.to_string(),
+            PaperPosition {
+                symbol: BYBIT_SYMBOL.to_string(),
+                qty,
+                initial_qty: qty,
+                entry_price: 70_000.0,
+                entry_fee: 0.0,
+                peak_price: 70_000.0,
+                trailing_armed: false,
+                trailing_stop_price: None,
+                entry_time: "2026-01-01T00:00:00Z".to_string(),
+                strategy_snapshot: Some(TradeStrategySnapshot {
+                    symbol: BYBIT_SYMBOL.to_string(),
+                    interval: 35,
+                    params,
+                    target_cap_pct: 2.0,
+                    stop_cap_pct: 1.0,
+                    signal_time: None,
+                }),
+                exit_stage: 0,
+                last_exit_bar_time: None,
+                realized_gross_pnl: 0.0,
+                realized_costs: 0.0,
+                applied_funding_ts: Vec::new(),
+                funding_pnl: 0.0,
+            },
+        );
+        snap
+    }
+
+    #[test]
+    fn desired_position_accepts_long_and_short_under_combined_strategy_and_rejects_combined() {
+        let long_snap = make_snapshot_with_position(TradeDirection::Long, 0.05);
+        let long_res = desired_position_from_snapshot(&long_snap).expect("LONG should be accepted");
+        assert_eq!(long_res, Some((true, 0.05, 70_000.0)));
+
+        let short_snap = make_snapshot_with_position(TradeDirection::Short, 0.04);
+        let short_res =
+            desired_position_from_snapshot(&short_snap).expect("SHORT should be accepted");
+        assert_eq!(short_res, Some((false, 0.04, 70_000.0)));
+
+        let combined_snap = make_snapshot_with_position(TradeDirection::Combined, 0.03);
+        let err = desired_position_from_snapshot(&combined_snap)
+            .expect_err("Combined position direction must be rejected");
+        assert!(err.contains("unrecognized strategy direction"));
+    }
+}

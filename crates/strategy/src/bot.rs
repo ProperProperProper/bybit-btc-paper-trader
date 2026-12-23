@@ -1011,13 +1011,12 @@ impl PaperTradingBot {
         let local = self.positions.get(tr_data::BYBIT_SYMBOL).cloned();
         match (exchange, local) {
             (Some((is_long, qty, entry_price)), None) => {
-                if !is_long {
-                    self.running = false;
-                    self.status_message = "FAIL-CLOSED RESTART RECONCILIATION: exchange BTCUSDT position is SHORT; this long-only bot will not adopt it".to_string();
-                    self.persist_state()?;
-                    return Ok(());
-                }
-                let params = self.active_params.clone();
+                let mut params = self.active_params.clone();
+                params.direction = if is_long {
+                    TradeDirection::Long
+                } else {
+                    TradeDirection::Short
+                };
                 self.positions.insert(
                     tr_data::BYBIT_SYMBOL.to_string(),
                     PaperPosition {
@@ -1049,12 +1048,16 @@ impl PaperTradingBot {
                 self.sync_active_projections();
                 self.status_message = format!(
                     "RESTART RECONCILIATION: adopted open Bybit {} BTCUSDT position ({qty:.3} @ {entry_price:.2})",
-                    "LONG"
+                    if is_long { "LONG" } else { "SHORT" }
                 );
                 self.persist_state()?;
             }
             (Some((is_long, qty, _)), Some(local)) => {
-                let local_is_long = true;
+                let local_is_long = local
+                    .strategy_snapshot
+                    .as_ref()
+                    .map(|s| s.params.direction != TradeDirection::Short)
+                    .unwrap_or(true);
                 if local_is_long != is_long || (local.qty - qty).abs() > 0.0005 {
                     self.running = false;
                     self.status_message = format!(
@@ -1580,6 +1583,17 @@ impl PaperTradingBot {
     pub fn persist_state(&self) -> Result<()> {
         if self.research_worker {
             bail!("research worker cannot persist the paper account");
+        }
+        if self.active_params.direction != TradeDirection::Combined {
+            bail!(
+                "HARD RULE: refusing to persist non-combined active_params ({:?})",
+                self.active_params.direction
+            );
+        }
+        if let Some(alt) = self.active_alternative_params.as_ref()
+            && let Err(reason) = alt.validate_for_promotion()
+        {
+            bail!("HARD RULE: refusing to persist invalid active_alternative_params: {reason}");
         }
         std::fs::create_dir_all(runtime_dir(&self.config_root))?;
         let state = PersistedPaperState {
@@ -2138,6 +2152,12 @@ impl PaperTradingBot {
         let result_params_match = result.params == params;
         if !result_symbol_matches || result.interval != norm_iv || !result_params_match {
             bail!("promotion result does not match symbol, interval, or parameters");
+        }
+        if params.direction != TradeDirection::Combined {
+            bail!(
+                "HARD RULE: only combined long+short strategies may be promoted (got {:?})",
+                params.direction
+            );
         }
         if !is_promotion_eligible(result) {
             bail!("HARD RULE: backtest result is not promotion-qualified");
@@ -2828,6 +2848,7 @@ impl PaperTradingBot {
                         // Paper must follow the latest persisted pair only.
                         if let Some((winner_interval, winner_long, _winner_short, _winner_result)) =
                             load_latest_unified_promoted(&self.config_root, &norm_sym)
+                            && winner_long.direction == TradeDirection::Combined
                         {
                             let cfg = SymbolPaperConfig {
                                 symbol: norm_sym.clone(),
@@ -2975,6 +2996,7 @@ impl PaperTradingBot {
                 sys.active_symbol = first.clone();
                 if !self.has_open_position(first)
                     && let Some((params, res)) = best_by_sym.get(first)
+                    && params.direction == TradeDirection::Combined
                 {
                     self.active_symbol = first.clone();
                     self.active_interval = res.interval;
@@ -4300,9 +4322,11 @@ impl PaperTradingBot {
                         // Freeze the causal ATR14 stop/target at entry using
                         // completed 35m candles. It never drifts afterwards.
                         let mut position_params = entry_params.clone();
-                        if is_short_mode {
-                            position_params.direction = crate::model::TradeDirection::Short;
-                        }
+                        position_params.direction = if is_short_mode {
+                            crate::model::TradeDirection::Short
+                        } else {
+                            crate::model::TradeDirection::Long
+                        };
                         let Some((stop_pct, target_pct)) =
                             crate::signals::hypothesis_exit_distances(
                                 entry_price,
@@ -4880,5 +4904,5 @@ async fn fetch_backtester_winner() -> Option<BacktesterWinner> {
         .json()
         .await
         .ok()?;
-    parse_combined_backtester_payload(&payload, false)
+    parse_combined_backtester_payload(&payload, true)
 }

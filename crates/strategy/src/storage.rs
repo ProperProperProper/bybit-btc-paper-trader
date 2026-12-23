@@ -904,6 +904,11 @@ pub fn save_winning_strategy(
     rank: usize,
     source: &str,
 ) -> Result<()> {
+    anyhow::ensure!(
+        res.params.direction == crate::model::TradeDirection::Combined,
+        "HARD RULE: refusing to save non-combined winning strategy ({:?})",
+        res.params.direction
+    );
     let conn = open_param_db(root)?;
     conn.execute(
         "INSERT INTO winning_strategies(symbol,interval,direction,rank,source,params_json,result_json,created_at)
@@ -969,11 +974,8 @@ pub fn save_unified_strategy_pair(
     source: &str,
 ) -> Result<()> {
     anyhow::ensure!(
-        matches!(
-            long_result.params.direction,
-            crate::model::TradeDirection::Long | crate::model::TradeDirection::Combined
-        ),
-        "refusing promotion record without a long/combined-direction result"
+        long_result.params.direction == crate::model::TradeDirection::Combined,
+        "HARD RULE: refusing promotion record without a combined long+short result"
     );
     anyhow::ensure!(
         long_result.params == *long_params,
@@ -1133,10 +1135,7 @@ pub fn load_latest_unified_promoted_with_created_at(
             continue;
         };
         if interval == 30
-            && matches!(
-                params.direction,
-                crate::model::TradeDirection::Long | crate::model::TradeDirection::Combined
-            )
+            && params.direction == crate::model::TradeDirection::Combined
             && long.params == params
             && [&long, &combined]
                 .iter()
@@ -1280,6 +1279,11 @@ pub fn save_profitable_params(
     params_value: &StrategyParams,
     res: &BacktestResult,
 ) -> Result<()> {
+    anyhow::ensure!(
+        params_value.direction == crate::model::TradeDirection::Combined,
+        "HARD RULE: refusing to save non-combined profitable params ({:?})",
+        params_value.direction
+    );
     if !res.total_return_pct.is_finite() || res.total_return_pct <= 0.0 {
         return Ok(());
     }
@@ -1326,7 +1330,9 @@ pub fn load_profitable_params(
     }) else {
         return Vec::new();
     };
-    rows.filter_map(Result::ok).collect()
+    rows.filter_map(Result::ok)
+        .filter(|seed| seed.params.direction == crate::model::TradeDirection::Combined)
+        .collect()
 }
 
 type StatsCacheMap = HashMap<(PathBuf, String), (Instant, Option<BacktestStatsRecord>)>;
@@ -1563,6 +1569,16 @@ pub fn load_symbol_strategy(root: &Path, symbol: &str) -> Result<SymbolPaperConf
         config.symbol = tr_data::BYBIT_SYMBOL.to_string();
         config.mode = "PAPER".to_string();
         config.interval = STRATEGY_INTERVALS[0];
+        if config.params.direction != crate::model::TradeDirection::Combined {
+            config.params.direction = crate::model::TradeDirection::Combined;
+        }
+        if config
+            .alternative_params
+            .as_ref()
+            .is_some_and(|alt| alt.validate_for_promotion().is_err())
+        {
+            config.alternative_params = None;
+        }
         if config != original {
             let _ = save_symbol_strategy(root, &config);
         }
@@ -1589,6 +1605,15 @@ pub fn load_symbol_strategy(root: &Path, symbol: &str) -> Result<SymbolPaperConf
 
 pub fn save_symbol_strategy(root: &Path, config: &SymbolPaperConfig) -> Result<()> {
     let mut canonical = config.clone();
+    anyhow::ensure!(
+        canonical.params.direction == crate::model::TradeDirection::Combined,
+        "HARD RULE: refusing to save non-combined strategy ({:?})",
+        canonical.params.direction
+    );
+    if let Some(alt) = canonical.alternative_params.as_ref() {
+        alt.validate_for_promotion()
+            .map_err(|e| anyhow::anyhow!("HARD RULE: invalid alternative_params: {e}"))?;
+    }
     canonical.symbol = tr_data::BYBIT_SYMBOL.to_string();
     canonical.mode = "PAPER".to_string();
     canonical.interval = STRATEGY_INTERVALS[0];

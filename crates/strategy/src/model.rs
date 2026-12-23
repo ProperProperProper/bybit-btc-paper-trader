@@ -750,7 +750,8 @@ pub fn normalize_strategy_interval(interval: usize) -> usize {
 }
 
 pub fn is_promotion_eligible(result: &BacktestResult) -> bool {
-    result.total_trades >= MIN_BACKTEST_TRADES
+    result.params.direction == TradeDirection::Combined
+        && result.total_trades >= MIN_BACKTEST_TRADES
         && result.total_return_pct > 0.0
         && result.profit_factor > 1.0
 }

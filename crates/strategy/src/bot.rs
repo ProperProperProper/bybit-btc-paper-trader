@@ -1976,13 +1976,10 @@ impl PaperTradingBot {
         }
         let _sys = load_trading_system(&self.config_root)?;
         self.active_symbol = tr_data::BYBIT_SYMBOL.to_string();
-        if self.has_any_open_position() {
-            // An open position owns the strategy snapshot used for its
-            // exits. Never replace it with a newly promoted config during
-            // startup or a hot reload.
-            self.sync_active_projections();
-            return Ok(());
-        }
+        // Hot-swap active strategy params even while a position is open.
+        // Open positions retain their own `strategy_snapshot.params.direction`
+        // (Long or Short, never Combined) so live mirroring stays intact while
+        // `active_alternative_params` immediately governs exits.
         // Snapshot any currently active valid combined Long+Short strategy (Tier 2)
         // before reloading from disk so a missing/invalid paper.json never wipes it.
         let prev_valid_combined = self
@@ -3358,8 +3355,7 @@ impl PaperTradingBot {
             // template or in-memory defaults for a new entry. Existing
             // positions may still be managed from their persisted snapshot.
             let config = load_symbol_strategy(&self.config_root, &sym).ok();
-            if !self.has_any_open_position()
-                && !self.strategy_is_locked()
+            if !self.strategy_is_locked()
                 && config
                     .as_ref()
                     .is_some_and(|config| !self.matches_campaign(config))
@@ -3372,9 +3368,7 @@ impl PaperTradingBot {
             } else {
                 None
             };
-            if let Some(winner) = backtester_winner.as_ref()
-                && !self.has_any_open_position()
-            {
+            if let Some(winner) = backtester_winner.as_ref() {
                 self.active_interval = normalize_strategy_interval(winner.interval);
                 self.active_params = winner.params.clone();
                 self.active_alternative_params = winner.alternative_params.clone();
@@ -3653,7 +3647,7 @@ impl PaperTradingBot {
                         .filter(|bar| bar.ts >= origin)
                         .cloned()
                         .collect(),
-                    None => Vec::new(),
+                    None => rolling_signal_bars.clone(),
                 }
             } else {
                 rolling_signal_bars.clone()
@@ -3691,7 +3685,14 @@ impl PaperTradingBot {
                         .positions
                         .get(&sym)
                         .filter(|p| p.qty > 0.0)
-                        .map(|p| (alt_params.direction, p.entry_price));
+                        .map(|p| {
+                            let dir = p
+                                .strategy_snapshot
+                                .as_ref()
+                                .map(|s| s.params.direction)
+                                .unwrap_or(alt_params.direction);
+                            (dir, p.entry_price)
+                        });
                     let (long_signal, short_signal, close_signal) =
                         crate::alternative_grid::evaluate_direct_math_signal(
                             decision_bars,
@@ -4587,25 +4588,23 @@ impl PaperTradingBot {
                             candidate.run_id,
                             candidate.score
                         );
-                        if !self.has_any_open_position() {
-                            self.active_interval = normalize_strategy_interval(candidate.interval);
-                            self.active_params = candidate.params.clone();
-                            self.active_alternative_params = candidate.alternative_params.clone();
-                            let persisted = SymbolPaperConfig {
-                                symbol: self.active_symbol.clone(),
-                                interval: self.active_interval,
-                                mode: "PAPER".to_string(),
-                                params: self.active_params.clone(),
-                                alternative_params: self.active_alternative_params.clone(),
-                                campaign_replay_origin_ts: self.campaign_replay_origin_ts,
-                                campaign_replay_activation_ts: self.campaign_replay_activation_ts,
-                                staged_evidence_hash: self.staged_evidence_hash.clone(),
-                                run_id: candidate.run_id.clone(),
-                                updated_at: chrono::Utc::now().to_rfc3339(),
-                            };
-                            if let Err(e) = save_symbol_strategy(&self.config_root, &persisted) {
-                                tracing::warn!("Failed to persist hot-loaded combined strategy to paper.json: {e:#}");
-                            }
+                        self.active_interval = normalize_strategy_interval(candidate.interval);
+                        self.active_params = candidate.params.clone();
+                        self.active_alternative_params = candidate.alternative_params.clone();
+                        let persisted = SymbolPaperConfig {
+                            symbol: self.active_symbol.clone(),
+                            interval: self.active_interval,
+                            mode: "PAPER".to_string(),
+                            params: self.active_params.clone(),
+                            alternative_params: self.active_alternative_params.clone(),
+                            campaign_replay_origin_ts: self.campaign_replay_origin_ts,
+                            campaign_replay_activation_ts: self.campaign_replay_activation_ts,
+                            staged_evidence_hash: self.staged_evidence_hash.clone(),
+                            run_id: candidate.run_id.clone(),
+                            updated_at: chrono::Utc::now().to_rfc3339(),
+                        };
+                        if let Err(e) = save_symbol_strategy(&self.config_root, &persisted) {
+                            tracing::warn!("Failed to persist hot-loaded combined strategy to paper.json: {e:#}");
                         }
                         self.cached_backtester_winner = Some(candidate);
                     }

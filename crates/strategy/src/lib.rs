@@ -82,9 +82,10 @@ pub use runtime_health::{
 };
 pub use rust_jepa::{RustJepaConfig, RustJepaModel, RustJepaOutput};
 pub use signals::{
-    bars_in_uptrend, evaluate_router_signals, evaluate_signals, get_market_session_phase,
-    hypothesis_entry_router_direction, hypothesis_router_entry_direction, is_jepa_uptrend,
-    is_uptrend, is_uptrend_at_bar, strategy_signal_latest, utc_to_us_eastern,
+    bars_in_downtrend, bars_in_uptrend, evaluate_router_signals, evaluate_signals,
+    get_market_session_phase, hypothesis_entry_router_direction, hypothesis_router_entry_direction,
+    is_downtrend, is_downtrend_at_bar, is_jepa_downtrend, is_jepa_uptrend, is_uptrend,
+    is_uptrend_at_bar, strategy_signal_latest, utc_to_us_eastern,
 };
 pub use storage::{
     LiveExecutionFill, LivePositionRisk, LiveRecoverySnapshot, NewResearchTask, ResearchTask,

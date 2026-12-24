@@ -13,7 +13,8 @@ use crate::model::{
 const PAPER_DATA_RETRY_SECS: i64 = 60;
 const MAX_RECENT_EXECUTION_AUDIT_EVENTS: usize = 200;
 use crate::signals::{
-    bars_in_uptrend, evaluate_signals, get_market_session_phase, is_jepa_uptrend, utc_to_us_eastern,
+    bars_in_downtrend, bars_in_uptrend, evaluate_signals, get_market_session_phase,
+    is_jepa_downtrend, is_jepa_uptrend, utc_to_us_eastern,
 };
 use crate::storage::{
     load_latest_unified_promoted, load_symbol_strategy, load_trading_system, save_symbol_strategy,
@@ -103,6 +104,20 @@ fn suppress_short_in_uptrend(signal: &mut StrategySignal, in_uptrend: bool) -> b
     if in_uptrend && signal.short_signal {
         signal.short_signal = false;
         signal.buy_signal = signal.long_signal;
+        true
+    } else {
+        false
+    }
+}
+
+/// Hard NO-LONG-IN-DOWNTREND gate helper.
+/// Suppresses `long_signal` on `signal` whenever `in_downtrend` is true, leaving
+/// `short_signal` and `close_signal`/`exit_signal` untouched. Returns `true` if
+/// a long entry signal was suppressed.
+fn suppress_long_in_downtrend(signal: &mut StrategySignal, in_downtrend: bool) -> bool {
+    if in_downtrend && signal.long_signal {
+        signal.long_signal = false;
+        signal.buy_signal = signal.short_signal;
         true
     } else {
         false
@@ -3792,6 +3807,55 @@ impl PaperTradingBot {
                 );
             }
 
+            // Hard NO-LONG-IN-DOWNTREND gate across ALL signal sources
+            // (BACKTESTER_COMBINED_LS, DIRECT_MATH_LOCAL, and legacy StrategyParams).
+            let ema_downtrend = bars_in_downtrend(
+                trend_bars,
+                long_params.entry_ema_fast,
+                long_params.entry_ema_slow,
+            );
+            let jepa_downtrend = self
+                .jepa_regime
+                .as_ref()
+                .is_some_and(|r| is_jepa_downtrend(&r.regime));
+            let downtrend_blocks_long = ema_downtrend || jepa_downtrend;
+            if let Some(sig) = alternative_signal.as_mut()
+                && suppress_long_in_downtrend(sig, downtrend_blocks_long)
+            {
+                tracing::warn!(
+                    symbol = %sym,
+                    strategy = %sig.entry_strategy,
+                    ema_downtrend,
+                    jepa_downtrend,
+                    "BLOCKED_LONG_IN_DOWNTREND: suppressed long entry signal"
+                );
+                self.record_execution_block(
+                    &sym,
+                    "LONG",
+                    "ENTRY",
+                    "DOWNTREND_GATE",
+                    "BLOCKED_LONG_IN_DOWNTREND",
+                );
+            }
+            if let Some(sig) = latest_long_signal.as_mut()
+                && suppress_long_in_downtrend(sig, downtrend_blocks_long)
+            {
+                tracing::warn!(
+                    symbol = %sym,
+                    strategy = %sig.entry_strategy,
+                    ema_downtrend,
+                    jepa_downtrend,
+                    "BLOCKED_LONG_IN_DOWNTREND: suppressed legacy long entry signal"
+                );
+                self.record_execution_block(
+                    &sym,
+                    "LONG",
+                    "ENTRY",
+                    "DOWNTREND_GATE",
+                    "BLOCKED_LONG_IN_DOWNTREND",
+                );
+            }
+
             let direction_mode =
                 PaperDirectionMode::from_mode_and_params(&configured_mode, &long_params);
             let entry_signal =
@@ -4267,6 +4331,33 @@ impl PaperTradingBot {
                             "ENTRY",
                             "UPTREND_GATE",
                             "BLOCKED_SHORT_IN_UPTREND",
+                        );
+                        self.pending_entries.remove(&sym);
+                        let _ = self.persist_state();
+                        continue;
+                    }
+                }
+                let is_long_mode = pending.signal.long_signal && !pending.signal.short_signal;
+                if is_long_mode {
+                    let pending_downtrend = bars_in_downtrend(
+                        &rolling_signal_bars,
+                        entry_params.entry_ema_fast,
+                        entry_params.entry_ema_slow,
+                    ) || self
+                        .jepa_regime
+                        .as_ref()
+                        .is_some_and(|r| is_jepa_downtrend(&r.regime));
+                    if pending_downtrend {
+                        tracing::warn!(
+                            symbol = %sym,
+                            "BLOCKED_LONG_IN_DOWNTREND: cancelled pending long entry in downtrend"
+                        );
+                        self.record_execution_block(
+                            &sym,
+                            "LONG",
+                            "ENTRY",
+                            "DOWNTREND_GATE",
+                            "BLOCKED_LONG_IN_DOWNTREND",
                         );
                         self.pending_entries.remove(&sym);
                         let _ = self.persist_state();
@@ -5051,5 +5142,32 @@ mod uptrend_short_gate_tests {
         assert!(!suppress_short_in_uptrend(&mut down_short, false));
         assert!(down_short.short_signal);
         assert!(down_short.buy_signal);
+    }
+
+    #[test]
+    fn suppress_long_in_downtrend_blocks_long_preserves_short_and_close() {
+        // Long-only signal in downtrend -> suppressed
+        let mut long_sig = sample_signal(true, false, false);
+        assert!(suppress_long_in_downtrend(&mut long_sig, true));
+        assert!(!long_sig.long_signal);
+        assert!(!long_sig.buy_signal);
+
+        // Short-only signal in downtrend -> untouched
+        let mut short_sig = sample_signal(false, true, false);
+        assert!(!suppress_long_in_downtrend(&mut short_sig, true));
+        assert!(short_sig.short_signal);
+        assert!(short_sig.buy_signal);
+
+        // Close/exit signal in downtrend -> untouched
+        let mut close_sig = sample_signal(false, false, true);
+        assert!(!suppress_long_in_downtrend(&mut close_sig, true));
+        assert!(close_sig.close_signal);
+        assert!(close_sig.exit_signal);
+
+        // Long signal in uptrend -> allowed
+        let mut up_long = sample_signal(true, false, false);
+        assert!(!suppress_long_in_downtrend(&mut up_long, false));
+        assert!(up_long.long_signal);
+        assert!(up_long.buy_signal);
     }
 }

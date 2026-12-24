@@ -119,6 +119,50 @@ pub fn bars_in_uptrend(candles: &[Bar], fast_period: usize, slow_period: usize) 
     is_uptrend(candles[last].close, ema_fast, ema_slow)
 }
 
+/// Hard downtrend detector: returns `true` when fast EMA is below slow EMA and
+/// close is below slow EMA (with finiteness checks).
+pub fn is_downtrend(close: f64, ema_fast: f64, ema_slow: f64) -> bool {
+    close.is_finite()
+        && ema_fast.is_finite()
+        && ema_slow.is_finite()
+        && ema_fast < ema_slow
+        && close < ema_slow
+}
+
+/// Evaluates `is_downtrend` at bar index `i` given optional precomputed EMA series.
+pub fn is_downtrend_at_bar(
+    close: f64,
+    ema_fast: Option<&[f64]>,
+    ema_slow: Option<&[f64]>,
+    i: usize,
+) -> bool {
+    let Some(ef) = ema_fast.and_then(|s| s.get(i).copied()) else {
+        return false;
+    };
+    let Some(es) = ema_slow.and_then(|s| s.get(i).copied()) else {
+        return false;
+    };
+    is_downtrend(close, ef, es)
+}
+
+/// Returns `true` when a JEPA/AI regime label indicates a downtrend/bearish
+/// regime (case-insensitive check for `"down"` or `"bear"`).
+pub fn is_jepa_downtrend(regime: &str) -> bool {
+    let lower = regime.to_ascii_lowercase();
+    lower.contains("down") || lower.contains("bear")
+}
+
+/// Convenience helper evaluating `is_downtrend` on the latest bar of `candles`.
+pub fn bars_in_downtrend(candles: &[Bar], fast_period: usize, slow_period: usize) -> bool {
+    if candles.is_empty() || fast_period == 0 || slow_period == 0 {
+        return false;
+    }
+    let last = candles.len() - 1;
+    let ema_fast = ema(candles, last, fast_period);
+    let ema_slow = ema(candles, last, slow_period);
+    is_downtrend(candles[last].close, ema_fast, ema_slow)
+}
+
 /// The registered entry vocabulary; every branch reads candles only through i.
 pub fn hypothesis_entry(candles: &[Bar], i: usize, p: &StrategyParams) -> bool {
     hypothesis_entry_direction(candles, i, p, TradeDirection::Long)
@@ -148,6 +192,16 @@ pub fn hypothesis_entry_direction(
     // Hard NO-SHORT-IN-UPTREND gate: never allow SHORT entries in an uptrend.
     if direction == TradeDirection::Short
         && is_uptrend(
+            candles[i].close,
+            ema(candles, i, p.entry_ema_fast),
+            ema(candles, i, p.entry_ema_slow),
+        )
+    {
+        return false;
+    }
+    // Hard NO-LONG-IN-DOWNTREND gate: never allow LONG entries in a downtrend.
+    if direction == TradeDirection::Long
+        && is_downtrend(
             candles[i].close,
             ema(candles, i, p.entry_ema_fast),
             ema(candles, i, p.entry_ema_slow),
@@ -246,13 +300,12 @@ pub fn evaluate_router_signals(candles: &[Bar], params: &StrategyParams) -> Vec<
         .filter_map(|i| {
             let family = hypothesis_entry_router_direction(candles, i, &params, params.direction)?;
             let bar = candles[i];
-            let uptrend = is_uptrend(
-                bar.close,
-                ema(candles, i, params.entry_ema_fast),
-                ema(candles, i, params.entry_ema_slow),
-            );
-            let long_signal =
-                matches!(params.direction, TradeDirection::Long | TradeDirection::Combined);
+            let ema_fast_val = ema(candles, i, params.entry_ema_fast);
+            let ema_slow_val = ema(candles, i, params.entry_ema_slow);
+            let uptrend = is_uptrend(bar.close, ema_fast_val, ema_slow_val);
+            let downtrend = is_downtrend(bar.close, ema_fast_val, ema_slow_val);
+            let long_signal = !downtrend
+                && matches!(params.direction, TradeDirection::Long | TradeDirection::Combined);
             let short_signal = !uptrend
                 && matches!(
                     params.direction,
@@ -485,6 +538,91 @@ mod uptrend_gate_tests {
             d_last,
             &p,
             TradeDirection::Short
+        ));
+    }
+
+    #[test]
+    fn is_downtrend_and_jepa_helpers() {
+        assert!(is_downtrend(95.0, 98.0, 100.0));
+        assert!(!is_downtrend(101.0, 98.0, 100.0)); // close >= ema_slow
+        assert!(!is_downtrend(95.0, 101.0, 100.0)); // ema_fast >= ema_slow
+        assert!(!is_downtrend(f64::NAN, 98.0, 100.0));
+        assert!(!is_downtrend(95.0, f64::NEG_INFINITY, 100.0));
+
+        assert!(is_jepa_downtrend("Trending-Down"));
+        assert!(is_jepa_downtrend("Bearish"));
+        assert!(is_jepa_downtrend("strong_downtrend"));
+        assert!(!is_jepa_downtrend("Trending-Up"));
+        assert!(!is_jepa_downtrend("Ranging"));
+        assert!(!is_jepa_downtrend("Bullish"));
+    }
+
+    #[test]
+    fn long_blocked_in_downtrend_while_short_and_uptrend_long_work() {
+        // Build 35 falling bars (clear downtrend: ema_fast < ema_slow && close < ema_slow)
+        // followed by a shallow bounce that breaks the 3-bar Donchian high while
+        // still below ema_slow.
+        let mut down_bars = Vec::new();
+        for i in 0..35 {
+            let p = 200.0 - i as f64 * 2.0;
+            down_bars.push(make_bar(i * 300, p + 0.5, p + 0.5, p - 1.0, p, 100.0));
+        }
+        // Last bar bounces above prior 3-bar high (~136.5) to 140.0, still well below slow EMA (~155)
+        down_bars.push(make_bar(35 * 300, 132.0, 141.0, 132.0, 140.0, 200.0));
+
+        let mut p = StrategyParams::default();
+        p.entry_family = EntryFamily::Donchian;
+        p.donchian_lookback = 3;
+        p.entry_ema_fast = 5;
+        p.entry_ema_slow = 20;
+        p.direction = TradeDirection::Combined;
+
+        let last = down_bars.len() - 1;
+        assert!(bars_in_downtrend(
+            &down_bars,
+            p.entry_ema_fast,
+            p.entry_ema_slow
+        ));
+        // Even though close > prior 3-bar high, LONG MUST be blocked in downtrend!
+        assert!(!hypothesis_entry_direction(
+            &down_bars,
+            last,
+            &p,
+            TradeDirection::Long
+        ));
+        // SHORT breakout on bar 34 (falling bar) MUST still work in downtrend!
+        assert!(hypothesis_entry_direction(
+            &down_bars,
+            34,
+            &p,
+            TradeDirection::Short
+        ));
+
+        // Build 35 rising bars (clear uptrend)
+        let mut up_bars = Vec::new();
+        for i in 0..35 {
+            let p_val = 100.0 + i as f64 * 2.0;
+            up_bars.push(make_bar(
+                i * 300,
+                p_val - 0.5,
+                p_val + 1.0,
+                p_val - 0.5,
+                p_val,
+                100.0,
+            ));
+        }
+        let u_last = up_bars.len() - 1;
+        assert!(!bars_in_downtrend(
+            &up_bars,
+            p.entry_ema_fast,
+            p.entry_ema_slow
+        ));
+        // LONG breakout in uptrend MUST work!
+        assert!(hypothesis_entry_direction(
+            &up_bars,
+            u_last,
+            &p,
+            TradeDirection::Long
         ));
     }
 }

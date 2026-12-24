@@ -210,29 +210,27 @@ fn round_btc_qty(qty: f64) -> f64 {
     (to_milli_lots(qty) as f64) / 1000.0
 }
 
-/// Sizes live orders using 95% of available Bybit wallet funds (`EXECUTION_ALLOCATION`)
-/// multiplied by live leverage (falling back to `ISOLATED_LEVERAGE`), capped by
-/// `--max-notional-usd`.
+/// Sizes live orders directly from 95% of live Bybit wallet balance (`EXECUTION_ALLOCATION`)
+/// multiplied by live leverage (falling back to `ISOLATED_LEVERAGE`).
 fn compute_live_target_qty(
     wallet_balance: Option<f64>,
     leverage: Option<f64>,
     ref_price: f64,
     fallback_qty: f64,
-    max_notional_usd: f64,
+    _max_notional_usd: f64,
 ) -> f64 {
     if !ref_price.is_finite() || ref_price <= 0.0 {
         return 0.0;
     }
-    let cap_qty = max_notional_usd / ref_price;
     let raw_qty = match wallet_balance.filter(|wb| wb.is_finite() && *wb > 0.0) {
         Some(wb) => {
             let lev = leverage
                 .filter(|l| l.is_finite() && *l > 0.0)
                 .unwrap_or(tr_data::ISOLATED_LEVERAGE as f64);
             let desired_notional = wb * tr_data::EXECUTION_ALLOCATION * lev;
-            (desired_notional / ref_price).min(cap_qty)
+            desired_notional / ref_price
         }
-        None => fallback_qty.min(cap_qty),
+        None => fallback_qty,
     };
     round_btc_qty(raw_qty)
 }

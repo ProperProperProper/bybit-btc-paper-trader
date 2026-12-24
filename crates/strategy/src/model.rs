@@ -978,7 +978,7 @@ impl Default for AlternativeGridParams {
     fn default() -> Self {
         Self {
             direction: TradeDirection::Combined,
-            allocation: None,
+            allocation: Some(tr_data::EXECUTION_ALLOCATION),
             safety_ema_fast: 5,
             safety_ema_slow: 12,
             entries: vec![

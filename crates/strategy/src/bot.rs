@@ -871,6 +871,15 @@ impl PaperTradingBot {
     /// Keep live paper sizing aligned with the 95% allocation used by every
     /// backtest/optimization run, leaving a cash buffer for fees and recovery.
     const PAPER_ALLOCATION: f64 = tr_data::EXECUTION_ALLOCATION;
+
+    fn normalize_alt_allocation(
+        alt: Option<AlternativeGridParams>,
+    ) -> Option<AlternativeGridParams> {
+        alt.map(|mut params| {
+            params.allocation = Some(Self::PAPER_ALLOCATION);
+            params
+        })
+    }
     pub const MAX_WATCHLIST_SYMBOLS: usize = 40;
 
     pub fn new(config_root: PathBuf) -> Self {
@@ -1728,9 +1737,11 @@ impl PaperTradingBot {
         self.active_symbol = tr_data::BYBIT_SYMBOL.to_string();
         self.active_interval = normalize_strategy_interval(state.active_interval);
         self.active_params = state.active_params;
-        self.active_alternative_params = state
-            .active_alternative_params
-            .filter(|alt| alt.validate_for_promotion().is_ok());
+        self.active_alternative_params = Self::normalize_alt_allocation(
+            state
+                .active_alternative_params
+                .filter(|alt| alt.validate_for_promotion().is_ok()),
+        );
         // Hard rule: never restore a single-direction strategy config.
         if self.active_params.direction != TradeDirection::Combined {
             self.active_params.direction = TradeDirection::Combined;
@@ -1739,7 +1750,8 @@ impl PaperTradingBot {
             if let Some(fallback) = load_fallback_combined_strategy_from_disk(&self.config_root) {
                 self.active_interval = normalize_strategy_interval(fallback.interval);
                 self.active_params = fallback.params;
-                self.active_alternative_params = fallback.alternative_params;
+                self.active_alternative_params =
+                    Self::normalize_alt_allocation(fallback.alternative_params);
             }
         }
         self.campaign_replay_origin_ts = state.campaign_replay_origin_ts;
@@ -2045,7 +2057,8 @@ impl PaperTradingBot {
             }
             self.active_interval = normalize_strategy_interval(strat.interval);
             self.active_params = strat.params;
-            self.active_alternative_params = strat.alternative_params;
+            self.active_alternative_params =
+                Self::normalize_alt_allocation(strat.alternative_params);
             self.campaign_replay_origin_ts = strat.campaign_replay_origin_ts;
             self.campaign_replay_activation_ts = strat.campaign_replay_activation_ts;
             self.staged_evidence_hash = strat.staged_evidence_hash.clone();
@@ -2056,7 +2069,7 @@ impl PaperTradingBot {
             );
             self.active_interval = iv;
             self.active_params = params;
-            self.active_alternative_params = Some(alt);
+            self.active_alternative_params = Self::normalize_alt_allocation(Some(alt));
             self.campaign_replay_origin_ts = origin_ts;
             self.campaign_replay_activation_ts = act_ts;
             self.staged_evidence_hash = hash;
@@ -2070,7 +2083,8 @@ impl PaperTradingBot {
             );
             self.active_interval = normalize_strategy_interval(fallback.interval);
             self.active_params = fallback.params.clone();
-            self.active_alternative_params = fallback.alternative_params.clone();
+            self.active_alternative_params =
+                Self::normalize_alt_allocation(fallback.alternative_params.clone());
             self.campaign_replay_origin_ts = None;
             self.campaign_replay_activation_ts = None;
             self.staged_evidence_hash = None;
@@ -3402,7 +3416,8 @@ impl PaperTradingBot {
             if let Some(winner) = backtester_winner.as_ref() {
                 self.active_interval = normalize_strategy_interval(winner.interval);
                 self.active_params = winner.params.clone();
-                self.active_alternative_params = winner.alternative_params.clone();
+                self.active_alternative_params =
+                    Self::normalize_alt_allocation(winner.alternative_params.clone());
             }
             let persisted_winner = self.authorized_staged_result(&sym);
             let paper_entry_authorized = backtester_winner.is_some()
@@ -4779,7 +4794,8 @@ impl PaperTradingBot {
                         );
                         self.active_interval = normalize_strategy_interval(candidate.interval);
                         self.active_params = candidate.params.clone();
-                        self.active_alternative_params = candidate.alternative_params.clone();
+                        self.active_alternative_params =
+                            Self::normalize_alt_allocation(candidate.alternative_params.clone());
                         let persisted = SymbolPaperConfig {
                             symbol: self.active_symbol.clone(),
                             interval: self.active_interval,

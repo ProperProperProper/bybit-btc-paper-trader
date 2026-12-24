@@ -210,6 +210,33 @@ fn round_btc_qty(qty: f64) -> f64 {
     (to_milli_lots(qty) as f64) / 1000.0
 }
 
+/// Sizes live orders using 95% of available Bybit wallet funds (`EXECUTION_ALLOCATION`)
+/// multiplied by live leverage (falling back to `ISOLATED_LEVERAGE`), capped by
+/// `--max-notional-usd`.
+fn compute_live_target_qty(
+    wallet_balance: Option<f64>,
+    leverage: Option<f64>,
+    ref_price: f64,
+    fallback_qty: f64,
+    max_notional_usd: f64,
+) -> f64 {
+    if !ref_price.is_finite() || ref_price <= 0.0 {
+        return 0.0;
+    }
+    let cap_qty = max_notional_usd / ref_price;
+    let raw_qty = match wallet_balance.filter(|wb| wb.is_finite() && *wb > 0.0) {
+        Some(wb) => {
+            let lev = leverage
+                .filter(|l| l.is_finite() && *l > 0.0)
+                .unwrap_or(tr_data::ISOLATED_LEVERAGE as f64);
+            let desired_notional = wb * tr_data::EXECUTION_ALLOCATION * lev;
+            (desired_notional / ref_price).min(cap_qty)
+        }
+        None => fallback_qty.min(cap_qty),
+    };
+    round_btc_qty(raw_qty)
+}
+
 fn next_order_link_id(prefix: &str) -> String {
     let seq = ORDER_SEQ.fetch_add(1, Ordering::Relaxed);
     let ms = now_epoch_millis();
@@ -732,7 +759,13 @@ async fn sync_and_reconcile_once(
                 );
                 return;
             }
-            let target_qty = round_btc_qty(want_qty.min(max_notional_usd / ref_price));
+            let target_qty = compute_live_target_qty(
+                wallet_balance,
+                leverage,
+                ref_price,
+                want_qty,
+                max_notional_usd,
+            );
             if target_qty >= 0.001 {
                 if execute_or_dry_run_order(
                     config_root,
@@ -838,7 +871,13 @@ async fn sync_and_reconcile_once(
                     );
                     return;
                 }
-                let target_qty = round_btc_qty(want_qty.min(max_notional_usd / ref_price));
+                let target_qty = compute_live_target_qty(
+                    wallet_balance,
+                    leverage,
+                    ref_price,
+                    want_qty,
+                    max_notional_usd,
+                );
                 if target_qty >= 0.001 {
                     if execute_or_dry_run_order(
                         config_root,
@@ -880,7 +919,20 @@ async fn sync_and_reconcile_once(
                     })
                     .unwrap_or(true);
                 if strat_qty_changed {
-                    let want_lots = to_milli_lots(want_qty.min(max_notional_usd / ref_price));
+                    let full_live_qty = compute_live_target_qty(
+                        wallet_balance,
+                        leverage,
+                        ref_price,
+                        want_qty,
+                        max_notional_usd,
+                    );
+                    let scale = snap
+                        .positions
+                        .get(BYBIT_SYMBOL)
+                        .filter(|p| p.initial_qty.is_finite() && p.initial_qty > 0.0)
+                        .map(|p| (p.qty / p.initial_qty).clamp(0.0, 1.0))
+                        .unwrap_or(1.0);
+                    let want_lots = to_milli_lots(round_btc_qty(full_live_qty * scale));
                     let live_lots = to_milli_lots(live_qty);
                     let delta_lots = want_lots - live_lots;
                     let resize_ok = if delta_lots <= -1 {

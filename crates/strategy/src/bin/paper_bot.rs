@@ -1,10 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use tr_strategy::PaperTradingRunner;
-
-const STRATEGY_UPDATE_INTERVAL_SECS: u64 = 86_400;
 
 struct Config {
     config_root: PathBuf,
@@ -285,152 +283,8 @@ fn load_active_and_top_candidates(
     (active_strategy, top_candidates)
 }
 
-fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 fn has_open_position(snap: &tr_strategy::BotSnapshot) -> bool {
     snap.position_qty > 0.0 || snap.positions.values().any(|p| p.qty > 0.0)
-}
-
-fn maybe_update_24h_strategy(
-    config_root: &std::path::Path,
-    config_root_24h: &std::path::Path,
-    snap_24h: &tr_strategy::BotSnapshot,
-    last_update_24h: &AtomicU64,
-) -> bool {
-    if has_open_position(snap_24h) {
-        return false;
-    }
-    let src = config_root
-        .join("strategies")
-        .join("US-BTCUSDT")
-        .join("paper.json");
-    if !src.exists() {
-        return false;
-    }
-    let dst = config_root_24h
-        .join("strategies")
-        .join("US-BTCUSDT")
-        .join("paper.json");
-    let now = now_epoch_secs();
-    let last = last_update_24h.load(Ordering::Relaxed);
-    let has_active = dst.exists() && !snap_24h.status_message.contains("waiting for a qualified");
-    if !has_active {
-        last_update_24h.store(0, Ordering::Relaxed);
-    }
-    if has_active && last > 0 && now.saturating_sub(last) < STRATEGY_UPDATE_INTERVAL_SECS {
-        return false;
-    }
-    if let Some(parent) = dst.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if std::fs::copy(&src, &dst).is_ok() {
-        last_update_24h.store(now, Ordering::Relaxed);
-        return true;
-    }
-    false
-}
-
-fn build_trader_24h_status(
-    snap_24h: &tr_strategy::BotSnapshot,
-    config_root_24h: &std::path::Path,
-    last_update_24h: &AtomicU64,
-) -> serde_json::Value {
-    let reconciled_trades: Vec<serde_json::Value> = snap_24h
-        .trade_history
-        .iter()
-        .map(|trade| {
-            // Historical records predate the centralized ledger. Recompute
-            // their USDT-linear long PnL from fills and persisted costs so
-            // old rows use the same accounting displayed for new rows.
-            let is_short = trade
-                .strategy_snapshot
-                .as_ref()
-                .is_some_and(|s| matches!(s.params.direction, tr_strategy::TradeDirection::Short));
-            let raw_gross = trade.qty * (trade.exit_price - trade.entry_price);
-            let gross = if is_short { -raw_gross } else { raw_gross };
-            let costs = if trade.costs.is_finite() && trade.costs >= 0.0 {
-                trade.costs
-            } else {
-                0.0
-            };
-            let net = gross - costs;
-            let margin = trade.qty * trade.entry_price / tr_data::ISOLATED_LEVERAGE as f64;
-            serde_json::json!({
-                "entry_time": trade.entry_time,
-                "exit_time": trade.exit_time,
-                "entry_price": trade.entry_price,
-                "exit_price": trade.exit_price,
-                "qty": trade.qty,
-                "gross_pnl": gross,
-                "costs": costs,
-                "net_pnl": net,
-                "return_pct": if margin > 0.0 { net / margin * 100.0 } else { 0.0 },
-                "reason": trade.reason,
-                "strategy_snapshot": trade.strategy_snapshot,
-            })
-        })
-        .collect();
-    let pnl: f64 = reconciled_trades
-        .iter()
-        .filter_map(|trade| trade.get("net_pnl").and_then(|value| value.as_f64()))
-        .sum();
-    let open_pos = snap_24h.positions.values().find(|p| p.qty > 0.0);
-    let pnl_pct = (pnl / tr_strategy::DEFAULT_TESTING_BALANCE) * 100.0;
-    let position_open = open_pos.is_some() || snap_24h.position_qty > 0.0;
-    let position_is_short = open_pos
-        .and_then(|p| p.strategy_snapshot.as_ref())
-        .is_some_and(|s| matches!(s.params.direction, tr_strategy::TradeDirection::Short));
-    let position_side = if position_open {
-        Some(if position_is_short { "SHORT" } else { "LONG" })
-    } else {
-        None
-    };
-    let position_qty = open_pos.map(|p| p.qty).unwrap_or(snap_24h.position_qty);
-    let position_entry_price = open_pos.map(|p| p.entry_price).unwrap_or(0.0);
-    let (active_strategy, _) = load_active_and_top_candidates(config_root_24h, true);
-    let last = last_update_24h.load(Ordering::Relaxed);
-    let next_update_secs = if last == 0 {
-        0
-    } else {
-        STRATEGY_UPDATE_INTERVAL_SECS.saturating_sub(now_epoch_secs().saturating_sub(last))
-    };
-
-    serde_json::json!({
-        "running": snap_24h.running,
-        "tick_count": snap_24h.tick_count,
-        "wallet_balance": snap_24h
-            .margin
-            .map(|m| m.wallet_balance_after_costs)
-            .or(Some(snap_24h.paper_balance)),
-        "available_balance": snap_24h
-            .margin
-            .map(|m| m.available_balance)
-            .or(Some(snap_24h.paper_balance)),
-        "position_margin": snap_24h.margin.map(|m| m.isolated_margin),
-        "mark_price": snap_24h.mark_price,
-        "unrealized_pnl": snap_24h.margin.map(|m| m.unrealized_pnl),
-        "maintenance_margin": snap_24h.margin.map(|m| m.maintenance_margin),
-        "liquidation_price": snap_24h.margin.map(|m| m.liquidation_price),
-        "bankruptcy_price": snap_24h.margin.map(|m| m.bankruptcy_price),
-        "pnl": pnl,
-        "pnl_pct": pnl_pct,
-        "position_open": position_open,
-        "position_side": position_side,
-        "position_qty": position_qty,
-        "position_entry_price": position_entry_price,
-        "active_strategy": active_strategy,
-        "next_update_secs": next_update_secs,
-        "status_message": snap_24h.status_message,
-        "regime": snap_24h.jepa_regime.as_ref().map(|j| j.regime.as_str()).unwrap_or("Unknown"),
-        "anomaly_alert": snap_24h.jepa_regime.as_ref().map(|j| j.anomaly_alert).unwrap_or(false),
-        "prediction_error": snap_24h.jepa_regime.as_ref().map(|j| j.prediction_error).unwrap_or(0.0),
-        "trades": reconciled_trades,
-    })
 }
 
 async fn spawn_intracandle_stop_monitor(runner: PaperTradingRunner) {
@@ -500,14 +354,7 @@ async fn spawn_intracandle_stop_monitor(runner: PaperTradingRunner) {
     });
 }
 
-async fn spawn_web_gui(
-    runner: PaperTradingRunner,
-    runner_24h: PaperTradingRunner,
-    config_root: PathBuf,
-    config_root_24h: PathBuf,
-    last_update_24h: Arc<AtomicU64>,
-    port: u16,
-) {
+async fn spawn_web_gui(runner: PaperTradingRunner, config_root: PathBuf, port: u16) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let addr = format!("127.0.0.1:{port}");
     let Ok(listener) = tokio::net::TcpListener::bind(&addr).await else {
@@ -529,10 +376,7 @@ async fn spawn_web_gui(
                 continue;
             }
             let runner = runner.clone();
-            let runner_24h = runner_24h.clone();
             let config_root = config_root.clone();
-            let config_root_24h = config_root_24h.clone();
-            let last_update_24h = last_update_24h.clone();
             let active_requests = active_requests.clone();
             tokio::spawn(async move {
                 struct RequestGuard(Arc<AtomicUsize>);
@@ -560,58 +404,21 @@ async fn spawn_web_gui(
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let (status, ctype, body) = if req.starts_with("POST /api/start") {
                     runner.start();
-                    runner_24h.start();
                     ("200 OK", "application/json", r#"{"ok":true}"#.to_string())
                 } else if req.starts_with("POST /api/stop") {
                     runner.stop();
-                    runner_24h.stop();
                     ("200 OK", "application/json", r#"{"ok":true}"#.to_string())
-                } else if req.starts_with("POST /api/apply-latest-24h") {
-                    let snap_24h = runner_24h.get_snapshot();
-                    if has_open_position(&snap_24h) {
-                        (
-                            "409 Conflict",
-                            "application/json",
-                            r#"{"ok":false,"message":"Close the 24h paper position before applying a new strategy."}"#.to_string(),
-                        )
-                    } else {
-                        last_update_24h.store(0, Ordering::Relaxed);
-                        if maybe_update_24h_strategy(
-                            &config_root,
-                            &config_root_24h,
-                            &snap_24h,
-                            &last_update_24h,
-                        ) {
-                            runner_24h.force_tick();
-                            (
-                                "200 OK",
-                                "application/json",
-                                r#"{"ok":true,"message":"Latest eligible strategy applied."}"#
-                                    .to_string(),
-                            )
-                        } else {
-                            (
-                                "404 Not Found",
-                                "application/json",
-                                r#"{"ok":false,"message":"No latest eligible strategy is available."}"#.to_string(),
-                            )
-                        }
-                    }
                 } else if req.starts_with("GET /api/snapshot") || req.starts_with("GET /api/status")
                 {
                     let snap = runner.get_snapshot();
-                    let snap_24h = runner_24h.get_snapshot();
                     let show_current_candidates = false;
                     let (active_strategy, top_candidates) =
                         load_active_and_top_candidates(&config_root, show_current_candidates);
-                    let trader_24h =
-                        build_trader_24h_status(&snap_24h, &config_root_24h, &last_update_24h);
                     let mut val =
                         serde_json::to_value(&snap).unwrap_or_else(|_| serde_json::json!({}));
                     if let Some(obj) = val.as_object_mut() {
                         obj.insert("active_strategy".into(), serde_json::json!(active_strategy));
                         obj.insert("top_candidates".into(), serde_json::json!(top_candidates));
-                        obj.insert("trader_24h".into(), trader_24h);
                     }
                     let json = serde_json::to_string(&val).unwrap_or_else(|_| "{}".into());
                     ("200 OK", "application/json", json)
@@ -641,8 +448,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     std::fs::create_dir_all(&cfg.config_root)?;
-    let config_root_24h = cfg.config_root.join("paper_24h");
-    std::fs::create_dir_all(&config_root_24h)?;
     println!(
         "starting Bybit BTC Strategy Lab Paper Trader (config_root={}, tick_secs={}, paper_only={})",
         cfg.config_root.display(),
@@ -651,72 +456,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let runner = PaperTradingRunner::spawn(cfg.config_root.clone(), cfg.tick_secs);
-    let runner_24h = PaperTradingRunner::spawn(config_root_24h.clone(), cfg.tick_secs);
-    let last_update_24h = Arc::new(AtomicU64::new(0));
-    let initial_24h = runner_24h.get_snapshot();
-    maybe_update_24h_strategy(
-        &cfg.config_root,
-        &config_root_24h,
-        &initial_24h,
-        &last_update_24h,
-    );
     let initial = runner.get_snapshot();
     print_snapshot(&initial);
 
     if cfg.once {
         runner.force_tick();
-        runner_24h.force_tick();
         tokio::time::sleep(Duration::from_secs(2)).await;
         let snap = runner.get_snapshot();
-        let snap_24h = runner_24h.get_snapshot();
-        maybe_update_24h_strategy(
-            &cfg.config_root,
-            &config_root_24h,
-            &snap_24h,
-            &last_update_24h,
-        );
         print_snapshot(&snap);
-        // Wait for both owning workers to checkpoint before exiting.
-        let shutdown_15m = runner.shutdown();
-        let shutdown_24h = runner_24h.shutdown();
-        if !shutdown_15m || !shutdown_24h {
+        // Wait for the owning worker to checkpoint before exiting.
+        if !runner.shutdown() {
             eprintln!("warning: paper runner shutdown was not acknowledged");
         }
         return Ok(());
     }
 
     spawn_intracandle_stop_monitor(runner.clone()).await;
-    spawn_web_gui(
-        runner.clone(),
-        runner_24h.clone(),
-        cfg.config_root.clone(),
-        config_root_24h.clone(),
-        last_update_24h.clone(),
-        cfg.port,
-    )
-    .await;
+    spawn_web_gui(runner.clone(), cfg.config_root.clone(), cfg.port).await;
 
     let mut last_tick_count = initial.tick_count;
     let mut last_status = initial.status_message;
-    let mut last_tick_24h = runner_24h.get_snapshot().tick_count;
     let mut poll = tokio::time::interval(Duration::from_secs(1));
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 println!("shutdown requested; stopping paper bot");
-                let shutdown_15m = runner.shutdown();
-                let shutdown_24h = runner_24h.shutdown();
-                if !shutdown_15m || !shutdown_24h {
+                if !runner.shutdown() {
                     eprintln!("warning: paper runner shutdown was not acknowledged");
                 }
                 break;
             }
             _ = terminate.recv() => {
                 println!("termination requested; stopping paper bot");
-                let shutdown_15m = runner.shutdown();
-                let shutdown_24h = runner_24h.shutdown();
-                if !shutdown_15m || !shutdown_24h {
+                if !runner.shutdown() {
                     eprintln!("warning: paper runner shutdown was not acknowledged");
                 }
                 break;
@@ -727,16 +500,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     print_snapshot(&snap);
                     last_tick_count = snap.tick_count;
                     last_status = snap.status_message;
-                }
-                let snap_24h = runner_24h.get_snapshot();
-                if snap_24h.running && snap_24h.tick_count != last_tick_24h {
-                    last_tick_24h = snap_24h.tick_count;
-                    maybe_update_24h_strategy(
-                        &cfg.config_root,
-                        &config_root_24h,
-                        &snap_24h,
-                        &last_update_24h,
-                    );
                 }
             }
         }

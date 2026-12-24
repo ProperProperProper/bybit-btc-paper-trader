@@ -749,7 +749,7 @@ async function refresh() {
       ? `PAPER PAUSED · ${s.status_message || dataLabel}`
       : (dataState === 'live_paper_cache' || dataState === 'exact_cache' ? s.status_message : `${dataLabel} · ${s.status_message || ''}`);
     const jepa = s.jepa_regime || {};
-    const regimeVal = jepa.regime || s.regime || (s.trader_24h && s.trader_24h.regime) || 'Unknown';
+    const regimeVal = jepa.regime || s.regime || 'Unknown';
     const anomalyAlert = typeof jepa.anomaly_alert === 'boolean' ? jepa.anomaly_alert : !!s.anomaly_alert;
     const predErr = typeof jepa.prediction_error === 'number' ? jepa.prediction_error : (typeof s.prediction_error === 'number' ? s.prediction_error : 0);
     const regimeEl = document.getElementById('regime-badge');

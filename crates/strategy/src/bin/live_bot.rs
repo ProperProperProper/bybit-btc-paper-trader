@@ -248,6 +248,33 @@ fn sync_strategy_from_paper_root(live_root: &std::path::Path) {
     }
 }
 
+/// Defense-in-depth uptrend detector for `live_bot`: returns `true` if either
+/// the latest chart candle satisfies `is_uptrend(close, ema_fast, ema_slow)` OR
+/// the JEPA regime label indicates an uptrend/bullish regime.
+fn snapshot_is_uptrend(snap: &tr_strategy::BotSnapshot) -> bool {
+    let ema_uptrend = snap
+        .chart_candles
+        .last()
+        .and_then(|c| Some((c.close, c.ema_fast?, c.ema_slow?)))
+        .is_some_and(|(close, ef, es)| tr_strategy::is_uptrend(close, ef, es));
+    let jepa_uptrend = snap
+        .jepa_regime
+        .as_ref()
+        .is_some_and(|r| tr_strategy::is_jepa_uptrend(&r.regime));
+    ema_uptrend || jepa_uptrend
+}
+
+/// Returns `true` when an opening/scale-in order (`!reduce_only`) must be
+/// blocked because it attempts to open or increase a SHORT during an uptrend.
+/// Reduce-only closes are NEVER blocked.
+fn should_block_opening_short(
+    is_buy: bool,
+    reduce_only: bool,
+    snap: &tr_strategy::BotSnapshot,
+) -> bool {
+    !reduce_only && !is_buy && snapshot_is_uptrend(snap)
+}
+
 fn desired_position_from_snapshot(snap: &tr_strategy::BotSnapshot) -> Result<Option<(bool, f64, f64)>, String> {
     let Some(pos) = snap.positions.get(BYBIT_SYMBOL).filter(|p| p.qty > 0.0) else {
         return Ok(None);
@@ -652,6 +679,19 @@ async fn sync_and_reconcile_once(
             .await;
         }
         (Some((want_long, want_qty, ref_price)), None) => {
+            if should_block_opening_short(want_long, false, &snap) {
+                eprintln!("[live_bot BLOCKED_SHORT_IN_UPTREND] Refused STRATEGY_ENTRY short in uptrend");
+                append_audit_event(
+                    config_root,
+                    "BLOCKED_SHORT_IN_UPTREND",
+                    serde_json::json!({
+                        "reason": "STRATEGY_ENTRY",
+                        "want_qty": want_qty,
+                        "jepa_regime": snap.jepa_regime.as_ref().map(|r| r.regime.as_str()),
+                    }),
+                );
+                return;
+            }
             let target_qty = round_btc_qty(want_qty.min(max_notional_usd / ref_price));
             if target_qty >= 0.001 {
                 if execute_or_dry_run_order(
@@ -732,6 +772,19 @@ async fn sync_and_reconcile_once(
                         _ => {}
                     }
                 }
+                if should_block_opening_short(want_long, false, &snap) {
+                    eprintln!("[live_bot BLOCKED_SHORT_IN_UPTREND] Refused STRATEGY_FLIP_OPEN short in uptrend");
+                    append_audit_event(
+                        config_root,
+                        "BLOCKED_SHORT_IN_UPTREND",
+                        serde_json::json!({
+                            "reason": "STRATEGY_FLIP_OPEN",
+                            "want_qty": want_qty,
+                            "jepa_regime": snap.jepa_regime.as_ref().map(|r| r.regime.as_str()),
+                        }),
+                    );
+                    return;
+                }
                 let target_qty = round_btc_qty(want_qty.min(max_notional_usd / ref_price));
                 if target_qty >= 0.001 {
                     if execute_or_dry_run_order(
@@ -791,18 +844,32 @@ async fn sync_and_reconcile_once(
                         .await
                         .is_ok()
                     } else if delta_lots >= 1 {
-                        execute_or_dry_run_order(
-                            config_root,
-                            client,
-                            armed,
-                            live_state,
-                            want_long,
-                            (delta_lots as f64) / 1000.0,
-                            false,
-                            "STRATEGY_SCALE_IN",
-                        )
-                        .await
-                        .is_ok()
+                        if should_block_opening_short(want_long, false, &snap) {
+                            eprintln!("[live_bot BLOCKED_SHORT_IN_UPTREND] Refused STRATEGY_SCALE_IN short in uptrend");
+                            append_audit_event(
+                                config_root,
+                                "BLOCKED_SHORT_IN_UPTREND",
+                                serde_json::json!({
+                                    "reason": "STRATEGY_SCALE_IN",
+                                    "delta_btc": (delta_lots as f64) / 1000.0,
+                                    "jepa_regime": snap.jepa_regime.as_ref().map(|r| r.regime.as_str()),
+                                }),
+                            );
+                            false
+                        } else {
+                            execute_or_dry_run_order(
+                                config_root,
+                                client,
+                                armed,
+                                live_state,
+                                want_long,
+                                (delta_lots as f64) / 1000.0,
+                                false,
+                                "STRATEGY_SCALE_IN",
+                            )
+                            .await
+                            .is_ok()
+                        }
                     } else {
                         true
                     };
@@ -1246,5 +1313,53 @@ mod tests {
         let err = desired_position_from_snapshot(&combined_snap)
             .expect_err("Combined position direction must be rejected");
         assert!(err.contains("unrecognized strategy direction"));
+    }
+
+    #[test]
+    fn live_bot_blocks_opening_short_in_uptrend_but_allows_long_downtrend_and_closes() {
+        // 1. EMA uptrend blocks opening short, allows long, allows reduce-only close
+        let mut up_snap = make_snapshot_with_position(TradeDirection::Short, 0.01);
+        up_snap.chart_candles.push(tr_strategy::runner::ChartCandle {
+            ts: 1_700_000_000,
+            open: 70_000.0,
+            high: 70_500.0,
+            low: 69_900.0,
+            close: 70_400.0,
+            ema_fast: Some(70_200.0),
+            ema_slow: Some(69_800.0),
+        });
+        assert!(should_block_opening_short(false, false, &up_snap)); // opening SHORT blocked
+        assert!(!should_block_opening_short(true, false, &up_snap)); // opening LONG allowed
+        assert!(!should_block_opening_short(false, true, &up_snap)); // reduce-only Sell allowed
+        assert!(!should_block_opening_short(true, true, &up_snap)); // reduce-only Buy (close short) allowed
+
+        // 2. JEPA Trending-Up / Bullish regime blocks opening short even without EMA uptrend
+        let mut jepa_snap = make_snapshot_with_position(TradeDirection::Short, 0.01);
+        jepa_snap.jepa_regime = Some(tr_strategy::jepa_regime::JepaRegimeSnapshot {
+            regime: "Trending-Up".to_string(),
+            anomaly_alert: false,
+            prediction_error: 0.1,
+        });
+        assert!(should_block_opening_short(false, false, &jepa_snap));
+        assert!(!should_block_opening_short(true, false, &jepa_snap));
+        assert!(!should_block_opening_short(true, true, &jepa_snap));
+
+        // 3. Downtrend allows opening short
+        let mut down_snap = make_snapshot_with_position(TradeDirection::Short, 0.01);
+        down_snap.chart_candles.push(tr_strategy::runner::ChartCandle {
+            ts: 1_700_000_000,
+            open: 70_000.0,
+            high: 70_100.0,
+            low: 69_400.0,
+            close: 69_500.0,
+            ema_fast: Some(69_700.0),
+            ema_slow: Some(70_100.0),
+        });
+        down_snap.jepa_regime = Some(tr_strategy::jepa_regime::JepaRegimeSnapshot {
+            regime: "Trending-Down".to_string(),
+            anomaly_alert: false,
+            prediction_error: 0.1,
+        });
+        assert!(!should_block_opening_short(false, false, &down_snap));
     }
 }

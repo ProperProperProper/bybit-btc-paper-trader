@@ -75,6 +75,50 @@ fn ema(candles: &[Bar], end: usize, period: usize) -> f64 {
     v
 }
 
+/// Hard uptrend detector: returns `true` when fast EMA is above slow EMA and
+/// close is above slow EMA (with finiteness checks).
+pub fn is_uptrend(close: f64, ema_fast: f64, ema_slow: f64) -> bool {
+    close.is_finite()
+        && ema_fast.is_finite()
+        && ema_slow.is_finite()
+        && ema_fast > ema_slow
+        && close > ema_slow
+}
+
+/// Evaluates `is_uptrend` at bar index `i` given optional precomputed EMA series.
+pub fn is_uptrend_at_bar(
+    close: f64,
+    ema_fast: Option<&[f64]>,
+    ema_slow: Option<&[f64]>,
+    i: usize,
+) -> bool {
+    let Some(ef) = ema_fast.and_then(|s| s.get(i).copied()) else {
+        return false;
+    };
+    let Some(es) = ema_slow.and_then(|s| s.get(i).copied()) else {
+        return false;
+    };
+    is_uptrend(close, ef, es)
+}
+
+/// Returns `true` when a JEPA/AI regime label indicates an uptrend/bullish
+/// regime (case-insensitive check for `"up"` or `"bull"`).
+pub fn is_jepa_uptrend(regime: &str) -> bool {
+    let lower = regime.to_ascii_lowercase();
+    lower.contains("up") || lower.contains("bull")
+}
+
+/// Convenience helper evaluating `is_uptrend` on the latest bar of `candles`.
+pub fn bars_in_uptrend(candles: &[Bar], fast_period: usize, slow_period: usize) -> bool {
+    if candles.is_empty() || fast_period == 0 || slow_period == 0 {
+        return false;
+    }
+    let last = candles.len() - 1;
+    let ema_fast = ema(candles, last, fast_period);
+    let ema_slow = ema(candles, last, slow_period);
+    is_uptrend(candles[last].close, ema_fast, ema_slow)
+}
+
 /// The registered entry vocabulary; every branch reads candles only through i.
 pub fn hypothesis_entry(candles: &[Bar], i: usize, p: &StrategyParams) -> bool {
     hypothesis_entry_direction(candles, i, p, TradeDirection::Long)
@@ -98,6 +142,16 @@ pub fn hypothesis_entry_direction(
         || p.entry_ema_fast == 0
         || p.entry_ema_slow == 0
         || i < p.donchian_lookback.max(p.entry_ema_slow).max(20)
+    {
+        return false;
+    }
+    // Hard NO-SHORT-IN-UPTREND gate: never allow SHORT entries in an uptrend.
+    if direction == TradeDirection::Short
+        && is_uptrend(
+            candles[i].close,
+            ema(candles, i, p.entry_ema_fast),
+            ema(candles, i, p.entry_ema_slow),
+        )
     {
         return false;
     }
@@ -192,6 +246,21 @@ pub fn evaluate_router_signals(candles: &[Bar], params: &StrategyParams) -> Vec<
         .filter_map(|i| {
             let family = hypothesis_entry_router_direction(candles, i, &params, params.direction)?;
             let bar = candles[i];
+            let uptrend = is_uptrend(
+                bar.close,
+                ema(candles, i, params.entry_ema_fast),
+                ema(candles, i, params.entry_ema_slow),
+            );
+            let long_signal =
+                matches!(params.direction, TradeDirection::Long | TradeDirection::Combined);
+            let short_signal = !uptrend
+                && matches!(
+                    params.direction,
+                    TradeDirection::Short | TradeDirection::Combined
+                );
+            if !long_signal && !short_signal {
+                return None;
+            }
             Some(StrategySignal {
                 bar_time: bar.ts,
                 open: bar.open,
@@ -200,8 +269,8 @@ pub fn evaluate_router_signals(candles: &[Bar], params: &StrategyParams) -> Vec<
                 close: bar.close,
                 buy_signal: true,
                 close_signal: false,
-                long_signal: matches!(params.direction, TradeDirection::Long | TradeDirection::Combined),
-                short_signal: matches!(params.direction, TradeDirection::Short | TradeDirection::Combined),
+                long_signal,
+                short_signal,
                 reverse_signal: false,
                 exit_signal: false,
                 entry_strategy: format!("ROUTER_{family:?}"),
@@ -320,4 +389,102 @@ pub fn strategy_signal_latest(
         .into_iter()
         .last()
         .ok_or_else(|| anyhow::anyhow!("insufficient candles for breakout strategy"))
+}
+
+#[cfg(test)]
+mod uptrend_gate_tests {
+    use super::*;
+    use crate::model::EntryFamily;
+
+    fn make_bar(ts: i64, open: f64, high: f64, low: f64, close: f64, volume: f64) -> Bar {
+        Bar {
+            ts,
+            open,
+            high,
+            low,
+            close,
+            volume,
+        }
+    }
+
+    #[test]
+    fn is_uptrend_and_jepa_helpers() {
+        assert!(is_uptrend(105.0, 102.0, 100.0));
+        assert!(!is_uptrend(99.0, 102.0, 100.0)); // close <= ema_slow
+        assert!(!is_uptrend(105.0, 99.0, 100.0)); // ema_fast <= ema_slow
+        assert!(!is_uptrend(f64::NAN, 102.0, 100.0));
+        assert!(!is_uptrend(105.0, f64::INFINITY, 100.0));
+
+        assert!(is_jepa_uptrend("Trending-Up"));
+        assert!(is_jepa_uptrend("Bullish"));
+        assert!(is_jepa_uptrend("strong_uptrend"));
+        assert!(!is_jepa_uptrend("Trending-Down"));
+        assert!(!is_jepa_uptrend("Ranging"));
+        assert!(!is_jepa_uptrend("Bearish"));
+    }
+
+    #[test]
+    fn short_blocked_in_uptrend_while_long_and_downtrend_short_work() {
+        // Build 35 rising bars (clear uptrend: ema_fast > ema_slow && close > ema_slow)
+        // followed by a shallow pullback that breaks the 3-bar Donchian low while
+        // still above ema_slow.
+        let mut up_bars = Vec::new();
+        for i in 0..35 {
+            let p = 100.0 + i as f64 * 2.0;
+            up_bars.push(make_bar(i * 300, p - 0.5, p + 1.0, p - 0.5, p, 100.0));
+        }
+        // Last bar dips below prior 3-bar low (~163.5) to 160.0, still well above slow EMA (~145)
+        up_bars.push(make_bar(35 * 300, 168.0, 168.0, 159.0, 160.0, 200.0));
+
+        let mut p = StrategyParams::default();
+        p.entry_family = EntryFamily::Donchian;
+        p.donchian_lookback = 3;
+        p.entry_ema_fast = 5;
+        p.entry_ema_slow = 20;
+        p.direction = TradeDirection::Combined;
+
+        let last = up_bars.len() - 1;
+        assert!(bars_in_uptrend(&up_bars, p.entry_ema_fast, p.entry_ema_slow));
+        // Even though close < prior 3-bar low, SHORT MUST be blocked in uptrend!
+        assert!(!hypothesis_entry_direction(
+            &up_bars,
+            last,
+            &p,
+            TradeDirection::Short
+        ));
+        // LONG breakout on bar 34 (rising bar) MUST still work in uptrend!
+        assert!(hypothesis_entry_direction(
+            &up_bars,
+            34,
+            &p,
+            TradeDirection::Long
+        ));
+
+        // Build 35 falling bars (clear downtrend: ema_fast < ema_slow && close < ema_slow)
+        let mut down_bars = Vec::new();
+        for i in 0..35 {
+            let p_val = 200.0 - i as f64 * 2.0;
+            down_bars.push(make_bar(
+                i * 300,
+                p_val + 0.5,
+                p_val + 0.5,
+                p_val - 1.0,
+                p_val,
+                100.0,
+            ));
+        }
+        let d_last = down_bars.len() - 1;
+        assert!(!bars_in_uptrend(
+            &down_bars,
+            p.entry_ema_fast,
+            p.entry_ema_slow
+        ));
+        // SHORT breakout in downtrend MUST work!
+        assert!(hypothesis_entry_direction(
+            &down_bars,
+            d_last,
+            &p,
+            TradeDirection::Short
+        ));
+    }
 }

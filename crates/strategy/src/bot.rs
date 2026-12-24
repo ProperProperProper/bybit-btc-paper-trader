@@ -12,7 +12,9 @@ use crate::model::{
 };
 const PAPER_DATA_RETRY_SECS: i64 = 60;
 const MAX_RECENT_EXECUTION_AUDIT_EVENTS: usize = 200;
-use crate::signals::{evaluate_signals, get_market_session_phase, utc_to_us_eastern};
+use crate::signals::{
+    bars_in_uptrend, evaluate_signals, get_market_session_phase, is_jepa_uptrend, utc_to_us_eastern,
+};
 use crate::storage::{
     load_latest_unified_promoted, load_symbol_strategy, load_trading_system, save_symbol_strategy,
     save_trading_system,
@@ -91,6 +93,20 @@ struct OptimizationRuntime {
     retry_after_ts: AtomicU64,
     /// Human-readable state from the detached research worker, surfaced by the UI bot.
     status: Mutex<String>,
+}
+
+/// Hard NO-SHORT-IN-UPTREND gate helper.
+/// Suppresses `short_signal` on `signal` whenever `in_uptrend` is true, leaving
+/// `long_signal` and `close_signal`/`exit_signal` untouched. Returns `true` if
+/// a short entry signal was suppressed.
+fn suppress_short_in_uptrend(signal: &mut StrategySignal, in_uptrend: bool) -> bool {
+    if in_uptrend && signal.short_signal {
+        signal.short_signal = false;
+        signal.buy_signal = signal.long_signal;
+        true
+    } else {
+        false
+    }
 }
 
 /// One paper decision is allowed per completed candle, including after a full
@@ -3665,16 +3681,17 @@ impl PaperTradingBot {
             let decision_bar_time = decision_bars.last().map(|bar| bar.ts).unwrap_or(0);
             // A signal is actionable only on the newest completed aggregate
             // candle. Never carry a historical cross forward into a later tick.
-            let latest_long_signal = long_signals
+            let mut latest_long_signal = long_signals
                 .iter()
                 .rev()
-                .find(|signal| signal.bar_time == decision_bar_time);
+                .find(|signal| signal.bar_time == decision_bar_time)
+                .cloned();
             let remote_signal = if !self.research_worker {
                 fetch_backtester_signal().await
             } else {
                 None
             };
-            let alternative_signal = remote_signal.or_else(|| {
+            let mut alternative_signal = remote_signal.or_else(|| {
                 self.active_alternative_params.as_ref().and_then(|params| {
                     if decision_bar_time <= 0 || decision_bars.len() < 2 {
                         return None;
@@ -3720,12 +3737,67 @@ impl PaperTradingBot {
                     })
                 })
             });
+
+            // Hard NO-SHORT-IN-UPTREND gate across ALL signal sources
+            // (BACKTESTER_COMBINED_LS, DIRECT_MATH_LOCAL, and legacy StrategyParams).
+            let trend_bars = if decision_bars.is_empty() {
+                &rolling_signal_bars
+            } else {
+                decision_bars
+            };
+            let ema_uptrend = bars_in_uptrend(
+                trend_bars,
+                long_params.entry_ema_fast,
+                long_params.entry_ema_slow,
+            );
+            let jepa_uptrend = self
+                .jepa_regime
+                .as_ref()
+                .is_some_and(|r| is_jepa_uptrend(&r.regime));
+            let uptrend_blocks_short = ema_uptrend || jepa_uptrend;
+            if let Some(sig) = alternative_signal.as_mut()
+                && suppress_short_in_uptrend(sig, uptrend_blocks_short)
+            {
+                tracing::warn!(
+                    symbol = %sym,
+                    strategy = %sig.entry_strategy,
+                    ema_uptrend,
+                    jepa_uptrend,
+                    "BLOCKED_SHORT_IN_UPTREND: suppressed short entry signal"
+                );
+                self.record_execution_block(
+                    &sym,
+                    "SHORT",
+                    "ENTRY",
+                    "UPTREND_GATE",
+                    "BLOCKED_SHORT_IN_UPTREND",
+                );
+            }
+            if let Some(sig) = latest_long_signal.as_mut()
+                && suppress_short_in_uptrend(sig, uptrend_blocks_short)
+            {
+                tracing::warn!(
+                    symbol = %sym,
+                    strategy = %sig.entry_strategy,
+                    ema_uptrend,
+                    jepa_uptrend,
+                    "BLOCKED_SHORT_IN_UPTREND: suppressed legacy short entry signal"
+                );
+                self.record_execution_block(
+                    &sym,
+                    "SHORT",
+                    "ENTRY",
+                    "UPTREND_GATE",
+                    "BLOCKED_SHORT_IN_UPTREND",
+                );
+            }
+
             let direction_mode =
                 PaperDirectionMode::from_mode_and_params(&configured_mode, &long_params);
             let entry_signal =
                 alternative_signal
                     .as_ref()
-                    .or(latest_long_signal)
+                    .or(latest_long_signal.as_ref())
                     .filter(|signal| {
                         direction_mode.allows_long_entry(signal)
                             || direction_mode.allows_short_entry(signal)
@@ -4175,6 +4247,32 @@ impl PaperTradingBot {
                 let entry_params = &pending.params;
                 let entry_signal = Some(&pending.signal);
                 let is_short_mode = pending.signal.short_signal && !pending.signal.long_signal;
+                if is_short_mode {
+                    let pending_uptrend = bars_in_uptrend(
+                        &rolling_signal_bars,
+                        entry_params.entry_ema_fast,
+                        entry_params.entry_ema_slow,
+                    ) || self
+                        .jepa_regime
+                        .as_ref()
+                        .is_some_and(|r| is_jepa_uptrend(&r.regime));
+                    if pending_uptrend {
+                        tracing::warn!(
+                            symbol = %sym,
+                            "BLOCKED_SHORT_IN_UPTREND: cancelled pending short entry in uptrend"
+                        );
+                        self.record_execution_block(
+                            &sym,
+                            "SHORT",
+                            "ENTRY",
+                            "UPTREND_GATE",
+                            "BLOCKED_SHORT_IN_UPTREND",
+                        );
+                        self.pending_entries.remove(&sym);
+                        let _ = self.persist_state();
+                        continue;
+                    }
+                }
                 let bar_time = entry_signal.map(|s| s.bar_time).unwrap_or(0);
                 let already_traded_bar = !can_act_on_completed_bar(
                     self.last_traded_bar_time.get(&sym).copied(),
@@ -4904,4 +5002,54 @@ async fn fetch_backtester_winner() -> Option<BacktesterWinner> {
         .await
         .ok()?;
     parse_combined_backtester_payload(&payload, true)
+}
+
+#[cfg(test)]
+mod uptrend_short_gate_tests {
+    use super::*;
+
+    fn sample_signal(long_signal: bool, short_signal: bool, close_signal: bool) -> StrategySignal {
+        StrategySignal {
+            bar_time: 1_700_000_000,
+            open: 100.0,
+            high: 101.0,
+            low: 99.0,
+            close: 100.5,
+            buy_signal: long_signal || short_signal,
+            close_signal,
+            long_signal,
+            short_signal,
+            reverse_signal: false,
+            exit_signal: close_signal,
+            entry_strategy: "BACKTESTER_COMBINED_LS".into(),
+            exit_mode: "BACKTESTER_COMBINED_LS".into(),
+        }
+    }
+
+    #[test]
+    fn suppress_short_in_uptrend_blocks_short_preserves_long_and_close() {
+        // Short-only signal in uptrend -> suppressed
+        let mut short_sig = sample_signal(false, true, false);
+        assert!(suppress_short_in_uptrend(&mut short_sig, true));
+        assert!(!short_sig.short_signal);
+        assert!(!short_sig.buy_signal);
+
+        // Long-only signal in uptrend -> untouched
+        let mut long_sig = sample_signal(true, false, false);
+        assert!(!suppress_short_in_uptrend(&mut long_sig, true));
+        assert!(long_sig.long_signal);
+        assert!(long_sig.buy_signal);
+
+        // Close/exit signal in uptrend -> untouched
+        let mut close_sig = sample_signal(false, false, true);
+        assert!(!suppress_short_in_uptrend(&mut close_sig, true));
+        assert!(close_sig.close_signal);
+        assert!(close_sig.exit_signal);
+
+        // Short signal in downtrend -> allowed
+        let mut down_short = sample_signal(false, true, false);
+        assert!(!suppress_short_in_uptrend(&mut down_short, false));
+        assert!(down_short.short_signal);
+        assert!(down_short.buy_signal);
+    }
 }

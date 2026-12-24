@@ -852,7 +852,10 @@ async function refresh(force = false) {
 
     const dpnl = Number(la.daily_realized_pnl || 0);
     const dpnlEl = document.getElementById('daily-pnl');
-    dpnlEl.textContent = `${dpnl >= 0 ? '+' : ''}$${dpnl.toFixed(2)}`;
+    const walletBal = (typeof la.wallet_balance === 'number' && Number.isFinite(la.wallet_balance)) ? la.wallet_balance : null;
+    const baseEq = walletBal !== null ? (walletBal - dpnl) : null;
+    const dpnlPct = (baseEq !== null && baseEq > 0) ? (dpnl / baseEq) * 100 : (walletBal !== null && walletBal > 0 ? (dpnl / walletBal) * 100 : 0);
+    dpnlEl.textContent = `${dpnl >= 0 ? '+' : '-'}$${Math.abs(dpnl).toFixed(2)} (${dpnlPct >= 0 ? '+' : ''}${dpnlPct.toFixed(2)}%)`;
     dpnlEl.className = 'val ' + (dpnl >= 0 ? 'pos' : 'neg');
     const breakerEl = document.getElementById('breaker-info');
     breakerEl.textContent =
@@ -908,6 +911,12 @@ async function refresh(force = false) {
           const pnl = toFiniteNum(c.closedPnl);
           const avgEntry = toFiniteNum(c.avgEntryPrice);
           const avgExit = toFiniteNum(c.avgExitPrice);
+          const qtyNum = toFiniteNum(c.qty);
+          const notional = (Number.isFinite(avgEntry) && Number.isFinite(qtyNum) && avgEntry > 0 && qtyNum > 0) ? (avgEntry * qtyNum) : NaN;
+          const pnlPct = (Number.isFinite(pnl) && Number.isFinite(notional) && notional > 0) ? (pnl / notional) * 100 : NaN;
+          const pnlStr = Number.isFinite(pnl)
+            ? `${pnl >= 0 ? '+' : '-'}$${Math.abs(pnl).toFixed(2)}${Number.isFinite(pnlPct) ? ` (${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}%)` : ''}`
+            : '--';
           const iso = fmtIso(c.updatedTime, false);
           return `<tr>
             <td>${iso === '--' ? '--' : iso.slice(0, 19)}</td>
@@ -915,7 +924,7 @@ async function refresh(force = false) {
             <td>${esc(c.qty)}</td>
             <td>${Number.isFinite(avgEntry) ? `$${avgEntry.toFixed(2)}` : '--'}</td>
             <td>${Number.isFinite(avgExit) ? `$${avgExit.toFixed(2)}` : '--'}</td>
-            <td class="${Number.isFinite(pnl) ? (pnl >= 0 ? 'pos' : 'neg') : ''}">${Number.isFinite(pnl) ? `${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}` : '--'}</td>
+            <td class="${Number.isFinite(pnl) ? (pnl >= 0 ? 'pos' : 'neg') : ''}">${pnlStr}</td>
           </tr>`;
         }).join('')
       : '<tr><td colspan="6" style="color:var(--muted)">No closed PnL rows</td></tr>';

@@ -16,75 +16,29 @@ use crate::model::Trade;
 use tr_core::Bar;
 use tr_data::PRODUCTION_STRATEGY_INTERVAL_MINUTES;
 
-/// Returns a copy of `params` with all Take-Profit / profit-target thresholds
+/// Returns a copy of `params` with explicit Take-Profit / profit-target values
 /// scaled to 70% (`TP_EXECUTION_SCALE`) for paper/live execution.
 ///
-/// The original `params` is never mutated, so repeated reloads or evaluations
-/// never compound the 0.70 multiplier.
+/// Non-TP exit strategies (e.g. Bollinger exits, Ratchet, SmartBreakeven,
+/// CrossDownFull with `min_profit_pct == 0.0`) and grid construction spacing
+/// are left untouched. The original `params` is never mutated.
 pub fn scale_alternative_grid_tp(params: &AlternativeGridParams) -> AlternativeGridParams {
     let mut scaled = params.clone();
-    scaled.construction = match scaled.construction {
-        GridConstruction::Percentage { spacing_pct } => GridConstruction::Percentage {
-            spacing_pct: scale_tp_value(spacing_pct),
-        },
-        GridConstruction::AtrSpaced {
-            atr_period,
-            multiplier,
-        } => GridConstruction::AtrSpaced {
-            atr_period,
-            multiplier: scale_tp_value(multiplier),
-        },
-        GridConstruction::VolatilityAdaptive {
-            atr_period,
-            baseline_period,
-            base_spacing_pct,
-            min_factor,
-            max_factor,
-        } => GridConstruction::VolatilityAdaptive {
-            atr_period,
-            baseline_period,
-            base_spacing_pct: scale_tp_value(base_spacing_pct),
-            min_factor,
-            max_factor,
-        },
-    };
     scaled.exits = scaled
         .exits
         .into_iter()
         .map(|exit| match exit {
-            GridExitFamily::CrossDownFull { min_profit_pct } => GridExitFamily::CrossDownFull {
-                min_profit_pct: scale_tp_value(min_profit_pct),
-            },
+            GridExitFamily::CrossDownFull { min_profit_pct } if min_profit_pct > 0.0 => {
+                GridExitFamily::CrossDownFull {
+                    min_profit_pct: scale_tp_value(min_profit_pct),
+                }
+            }
             GridExitFamily::TimedProfit {
                 max_hold_bars,
                 min_profit_pct,
-            } => GridExitFamily::TimedProfit {
+            } if min_profit_pct > 0.0 => GridExitFamily::TimedProfit {
                 max_hold_bars,
                 min_profit_pct: scale_tp_value(min_profit_pct),
-            },
-            GridExitFamily::Ratchet {
-                activation_pct,
-                step,
-                offset,
-                atr_period,
-                mode,
-                cross_down_override,
-            } => GridExitFamily::Ratchet {
-                activation_pct: scale_tp_value(activation_pct),
-                step,
-                offset,
-                atr_period,
-                mode,
-                cross_down_override,
-            },
-            GridExitFamily::SmartBreakeven {
-                atr_period,
-                arm_atr_multiple,
-                lock_atr_multiple,
-            } => GridExitFamily::SmartBreakeven {
-                atr_period,
-                arm_atr_multiple: scale_tp_value(arm_atr_multiple),
-                lock_atr_multiple,
             },
             other => other,
         })
@@ -471,7 +425,8 @@ mod tests {
         let scaled = scale_alternative_grid_tp(&params);
         match scaled.construction {
             GridConstruction::Percentage { spacing_pct } => {
-                assert!((spacing_pct - 0.014).abs() < 1e-12);
+                // Grid spacing is untouched when not an explicit TP value
+                assert!((spacing_pct - 0.02).abs() < 1e-12);
             }
             other => panic!("unexpected construction: {other:?}"),
         }
@@ -489,7 +444,8 @@ mod tests {
         }
         match scaled.exits[2] {
             GridExitFamily::Ratchet { activation_pct, .. } => {
-                assert!((activation_pct - 0.035).abs() < 1e-12);
+                // Non-TP Ratchet exit is untouched
+                assert!((activation_pct - 0.05).abs() < 1e-12);
             }
             other => panic!("unexpected exit[2]: {other:?}"),
         }
@@ -497,7 +453,8 @@ mod tests {
             GridExitFamily::SmartBreakeven {
                 arm_atr_multiple, ..
             } => {
-                assert!((arm_atr_multiple - 1.4).abs() < 1e-12);
+                // Non-TP SmartBreakeven exit is untouched
+                assert!((arm_atr_multiple - 2.0).abs() < 1e-12);
             }
             other => panic!("unexpected exit[3]: {other:?}"),
         }

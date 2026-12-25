@@ -3728,6 +3728,8 @@ impl PaperTradingBot {
                     }
                     let alt_params: crate::alternative_grid::AlternativeGridParams =
                         serde_json::from_value(serde_json::to_value(params).ok()?).ok()?;
+                    let scaled_alt_params =
+                        crate::alternative_paper::scale_alternative_grid_tp(&alt_params);
                     let open_pos = self
                         .positions
                         .get(&sym)
@@ -3737,13 +3739,13 @@ impl PaperTradingBot {
                                 .strategy_snapshot
                                 .as_ref()
                                 .map(|s| s.params.direction)
-                                .unwrap_or(alt_params.direction);
+                                .unwrap_or(scaled_alt_params.direction);
                             (dir, p.entry_price)
                         });
                     let (long_signal, short_signal, close_signal) =
                         crate::alternative_grid::evaluate_direct_math_signal(
                             decision_bars,
-                            &alt_params,
+                            &scaled_alt_params,
                             open_pos,
                         );
                     if !long_signal && !short_signal && !close_signal {
@@ -3958,7 +3960,8 @@ impl PaperTradingBot {
                 // Check intrabar risk exits (take profit, stop loss, trailing stop)
                 let short_exit = if position_is_short {
                     let stop = pos.entry_price * (1.0 + position_params.stop_loss_pct);
-                    let target = pos.entry_price * (1.0 - position_params.take_profit_pct);
+                    let target = pos.entry_price
+                        * (1.0 - crate::exits::scale_tp_value(position_params.take_profit_pct));
                     if current_price >= stop {
                         Some((
                             "STOP_LOSS",
@@ -4642,7 +4645,9 @@ impl PaperTradingBot {
                                     .set_live_protective_stops(
                                         entry_price,
                                         position_params.stop_loss_pct,
-                                        position_params.take_profit_pct,
+                                        crate::exits::scale_tp_value(
+                                            position_params.take_profit_pct,
+                                        ),
                                         true,
                                     )
                                     .await

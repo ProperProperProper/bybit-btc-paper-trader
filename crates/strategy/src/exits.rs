@@ -4,6 +4,17 @@ use crate::model::{
 const QTY_STEP: f64 = 0.001;
 const TICK_SIZE: f64 = 0.10;
 
+/// Strict paper/live execution Take-Profit scaling factor (70%).
+/// Applied at execution/exit-evaluation time so persisted strategy TP values
+/// are never mutated or compounded across restarts.
+pub const TP_EXECUTION_SCALE: f64 = 0.70;
+
+/// Returns the effective paper/live take-profit threshold (70% of the strategy's TP value).
+#[inline]
+pub fn scale_tp_value(tp: f64) -> f64 {
+    tp * TP_EXECUTION_SCALE
+}
+
 /// Pure local exchange-order emulator. It is deliberately independent of
 /// network clients so paper, replay, and research can consume identical order
 /// transitions and event records.
@@ -151,14 +162,22 @@ impl PaperOrderEngine {
             TradeDirection::Short => entry + 1.5 * atr,
         });
         let target = tick(match take_profit_pct {
-            Some(pct) if pct.is_finite() && pct > 0.0 => match direction {
-                TradeDirection::Long | TradeDirection::Combined => entry * (1.0 + pct),
-                TradeDirection::Short => entry * (1.0 - pct),
-            },
-            _ => match direction {
-                TradeDirection::Long | TradeDirection::Combined => entry + 1.5 * atr,
-                TradeDirection::Short => entry - 1.5 * atr,
-            },
+            Some(pct) if pct.is_finite() && pct > 0.0 => {
+                let effective_pct = scale_tp_value(pct);
+                match direction {
+                    TradeDirection::Long | TradeDirection::Combined => {
+                        entry * (1.0 + effective_pct)
+                    }
+                    TradeDirection::Short => entry * (1.0 - effective_pct),
+                }
+            }
+            _ => {
+                let effective_dist = scale_tp_value(1.5 * atr);
+                match direction {
+                    TradeDirection::Long | TradeDirection::Combined => entry + effective_dist,
+                    TradeDirection::Short => entry - effective_dist,
+                }
+            }
         });
         self.orders = vec![
             PaperOrder {
@@ -601,13 +620,12 @@ impl RiskTracker {
         }
 
         if self.params.take_profit_pct.is_finite() && self.params.take_profit_pct > 0.0 {
+            let effective_tp_pct = scale_tp_value(self.params.take_profit_pct);
             let target = match self.direction {
                 TradeDirection::Long | TradeDirection::Combined => {
-                    round_tick(self.entry_price * (1.0 + self.params.take_profit_pct))
+                    round_tick(self.entry_price * (1.0 + effective_tp_pct))
                 }
-                TradeDirection::Short => {
-                    round_tick(self.entry_price * (1.0 - self.params.take_profit_pct))
-                }
+                TradeDirection::Short => round_tick(self.entry_price * (1.0 - effective_tp_pct)),
             };
             if (matches!(
                 self.direction,
@@ -644,15 +662,90 @@ impl RiskTracker {
                 }
                 TradeDirection::Short => round_tick(self.entry_price + 1.5 * self.entry_atr),
             },
-            "TAKE_PROFIT" => match self.direction {
-                TradeDirection::Long | TradeDirection::Combined => {
-                    round_tick(self.entry_price * (1.0 + self.params.take_profit_pct))
+            "TAKE_PROFIT" => {
+                let effective_tp_pct = scale_tp_value(self.params.take_profit_pct);
+                match self.direction {
+                    TradeDirection::Long | TradeDirection::Combined => {
+                        round_tick(self.entry_price * (1.0 + effective_tp_pct))
+                    }
+                    TradeDirection::Short => {
+                        round_tick(self.entry_price * (1.0 - effective_tp_pct))
+                    }
                 }
-                TradeDirection::Short => {
-                    round_tick(self.entry_price * (1.0 - self.params.take_profit_pct))
-                }
-            },
+            }
             _ => trigger_price,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn risk_tracker_scales_tp_to_70_percent_without_mutating_params() {
+        let mut params = StrategyParams::default();
+        params.take_profit_pct = 0.04; // 4% strategy TP -> 2.8% effective execution TP
+        params.stop_loss_pct = 0.02;
+
+        // Long: entry 100_000 -> 70% TP at 102_800.0 (not 104_000.0)
+        let mut long_tracker =
+            RiskTracker::new("BTCUSDT".into(), 100_000.0, 0.01, params.clone());
+        assert_eq!(long_tracker.evaluate_intrabar_exit(102_799.9), None);
+        assert_eq!(
+            long_tracker.evaluate_intrabar_exit(102_800.0),
+            Some("TAKE_PROFIT")
+        );
+        assert!((long_tracker.executable_exit_price("TAKE_PROFIT", 102_800.0) - 102_800.0).abs() < 1e-6);
+        // Original strategy TP must remain unmutated (no compounding)
+        assert!((long_tracker.params.take_profit_pct - 0.04).abs() < 1e-12);
+
+        // Short: entry 100_000 -> 70% TP at 97_200.0 (not 96_000.0)
+        let mut short_tracker =
+            RiskTracker::new_short("BTCUSDT".into(), 100_000.0, 0.01, params);
+        assert_eq!(short_tracker.evaluate_intrabar_exit(97_200.1), None);
+        assert_eq!(
+            short_tracker.evaluate_intrabar_exit(97_200.0),
+            Some("TAKE_PROFIT")
+        );
+        assert!((short_tracker.executable_exit_price("TAKE_PROFIT", 97_200.0) - 97_200.0).abs() < 1e-6);
+        assert!((short_tracker.params.take_profit_pct - 0.04).abs() < 1e-12);
+    }
+
+    #[test]
+    fn paper_order_engine_places_tp1_at_70_percent() {
+        let mut engine = PaperOrderEngine::default();
+        engine.place_signed(
+            TradeDirection::Long,
+            "BTCUSDT",
+            100_000.0,
+            0.01,
+            1_000.0,
+            Some(0.04),
+            1_000,
+        );
+        let tp = engine
+            .orders
+            .iter()
+            .find(|o| matches!(o.kind, PaperOrderKind::Tp1Limit))
+            .expect("TP1 order");
+        assert!((tp.trigger_or_limit_price - 102_800.0).abs() < 1e-6);
+
+        let mut short_engine = PaperOrderEngine::default();
+        short_engine.place_signed(
+            TradeDirection::Short,
+            "BTCUSDT",
+            100_000.0,
+            0.01,
+            1_000.0,
+            Some(0.04),
+            1_000,
+        );
+        let short_tp = short_engine
+            .orders
+            .iter()
+            .find(|o| matches!(o.kind, PaperOrderKind::Tp1Limit))
+            .expect("short TP1 order");
+        assert!((short_tp.trigger_or_limit_price - 97_200.0).abs() < 1e-6);
     }
 }

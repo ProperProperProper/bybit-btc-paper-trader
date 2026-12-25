@@ -8,12 +8,89 @@
 //! submitted through the existing paper-only order boundary.
 
 use crate::alternative_grid::{
-    AlternativeGridEvent, AlternativeGridOpenPosition, AlternativeGridParams,
-    run_alternative_grid_event_stream_range_incremental,
+    AlternativeGridEvent, AlternativeGridOpenPosition, AlternativeGridParams, GridConstruction,
+    GridExitFamily, run_alternative_grid_event_stream_range_incremental,
 };
+use crate::exits::scale_tp_value;
 use crate::model::Trade;
 use tr_core::Bar;
 use tr_data::PRODUCTION_STRATEGY_INTERVAL_MINUTES;
+
+/// Returns a copy of `params` with all Take-Profit / profit-target thresholds
+/// scaled to 70% (`TP_EXECUTION_SCALE`) for paper/live execution.
+///
+/// The original `params` is never mutated, so repeated reloads or evaluations
+/// never compound the 0.70 multiplier.
+pub fn scale_alternative_grid_tp(params: &AlternativeGridParams) -> AlternativeGridParams {
+    let mut scaled = params.clone();
+    scaled.construction = match scaled.construction {
+        GridConstruction::Percentage { spacing_pct } => GridConstruction::Percentage {
+            spacing_pct: scale_tp_value(spacing_pct),
+        },
+        GridConstruction::AtrSpaced {
+            atr_period,
+            multiplier,
+        } => GridConstruction::AtrSpaced {
+            atr_period,
+            multiplier: scale_tp_value(multiplier),
+        },
+        GridConstruction::VolatilityAdaptive {
+            atr_period,
+            baseline_period,
+            base_spacing_pct,
+            min_factor,
+            max_factor,
+        } => GridConstruction::VolatilityAdaptive {
+            atr_period,
+            baseline_period,
+            base_spacing_pct: scale_tp_value(base_spacing_pct),
+            min_factor,
+            max_factor,
+        },
+    };
+    scaled.exits = scaled
+        .exits
+        .into_iter()
+        .map(|exit| match exit {
+            GridExitFamily::CrossDownFull { min_profit_pct } => GridExitFamily::CrossDownFull {
+                min_profit_pct: scale_tp_value(min_profit_pct),
+            },
+            GridExitFamily::TimedProfit {
+                max_hold_bars,
+                min_profit_pct,
+            } => GridExitFamily::TimedProfit {
+                max_hold_bars,
+                min_profit_pct: scale_tp_value(min_profit_pct),
+            },
+            GridExitFamily::Ratchet {
+                activation_pct,
+                step,
+                offset,
+                atr_period,
+                mode,
+                cross_down_override,
+            } => GridExitFamily::Ratchet {
+                activation_pct: scale_tp_value(activation_pct),
+                step,
+                offset,
+                atr_period,
+                mode,
+                cross_down_override,
+            },
+            GridExitFamily::SmartBreakeven {
+                atr_period,
+                arm_atr_multiple,
+                lock_atr_multiple,
+            } => GridExitFamily::SmartBreakeven {
+                atr_period,
+                arm_atr_multiple: scale_tp_value(arm_atr_multiple),
+                lock_atr_multiple,
+            },
+            other => other,
+        })
+        .collect();
+    scaled
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlternativePaperAction {
@@ -105,7 +182,7 @@ impl AlternativePaperAdapter {
             symbol,
             PRODUCTION_STRATEGY_INTERVAL_MINUTES,
             candles,
-            self.params.clone(),
+            scale_alternative_grid_tp(&self.params),
             self.capital,
             self.allocation,
             self.slippage_bps,
@@ -161,7 +238,7 @@ impl AlternativePaperAdapter {
             symbol,
             PRODUCTION_STRATEGY_INTERVAL_MINUTES,
             candles,
-            self.params.clone(),
+            scale_alternative_grid_tp(&self.params),
             self.capital,
             self.allocation,
             self.slippage_bps,
@@ -218,7 +295,7 @@ mod tests {
             "BTCUSDT",
             30,
             &candles,
-            params.clone(),
+            scale_alternative_grid_tp(&params),
             1_000.0,
             0.95,
             2.0,
@@ -298,7 +375,7 @@ mod tests {
             "BTCUSDT",
             30,
             &candles,
-            params.clone(),
+            scale_alternative_grid_tp(&params),
             1_000.0,
             0.95,
             2.0,
@@ -320,7 +397,7 @@ mod tests {
             "BTCUSDT",
             30,
             &candles,
-            params.clone(),
+            scale_alternative_grid_tp(&params),
             1_000.0,
             0.95,
             2.0,
@@ -361,5 +438,75 @@ mod tests {
                 .on_completed_event_stream("BTCUSDT", &candles)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn scale_alternative_grid_tp_scales_all_tp_fields_to_70_percent_without_mutating() {
+        let params = AlternativeGridParams {
+            construction: GridConstruction::Percentage { spacing_pct: 0.02 },
+            exits: vec![
+                GridExitFamily::CrossDownFull {
+                    min_profit_pct: 0.01,
+                },
+                GridExitFamily::TimedProfit {
+                    max_hold_bars: 10,
+                    min_profit_pct: 0.03,
+                },
+                GridExitFamily::Ratchet {
+                    activation_pct: 0.05,
+                    step: 0.005,
+                    offset: 0.005,
+                    atr_period: 14,
+                    mode: crate::alternative_grid::RatchetMode::Percentage,
+                    cross_down_override: crate::alternative_grid::CrossDownOverride::None,
+                },
+                GridExitFamily::SmartBreakeven {
+                    atr_period: 14,
+                    arm_atr_multiple: 2.0,
+                    lock_atr_multiple: 0.5,
+                },
+            ],
+            ..Default::default()
+        };
+        let scaled = scale_alternative_grid_tp(&params);
+        match scaled.construction {
+            GridConstruction::Percentage { spacing_pct } => {
+                assert!((spacing_pct - 0.014).abs() < 1e-12);
+            }
+            other => panic!("unexpected construction: {other:?}"),
+        }
+        match scaled.exits[0] {
+            GridExitFamily::CrossDownFull { min_profit_pct } => {
+                assert!((min_profit_pct - 0.007).abs() < 1e-12);
+            }
+            other => panic!("unexpected exit[0]: {other:?}"),
+        }
+        match scaled.exits[1] {
+            GridExitFamily::TimedProfit { min_profit_pct, .. } => {
+                assert!((min_profit_pct - 0.021).abs() < 1e-12);
+            }
+            other => panic!("unexpected exit[1]: {other:?}"),
+        }
+        match scaled.exits[2] {
+            GridExitFamily::Ratchet { activation_pct, .. } => {
+                assert!((activation_pct - 0.035).abs() < 1e-12);
+            }
+            other => panic!("unexpected exit[2]: {other:?}"),
+        }
+        match scaled.exits[3] {
+            GridExitFamily::SmartBreakeven {
+                arm_atr_multiple, ..
+            } => {
+                assert!((arm_atr_multiple - 1.4).abs() < 1e-12);
+            }
+            other => panic!("unexpected exit[3]: {other:?}"),
+        }
+        // Original params must remain completely untouched
+        match params.construction {
+            GridConstruction::Percentage { spacing_pct } => {
+                assert!((spacing_pct - 0.02).abs() < 1e-12);
+            }
+            other => panic!("unexpected original construction: {other:?}"),
+        }
     }
 }

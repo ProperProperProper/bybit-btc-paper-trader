@@ -43,9 +43,10 @@ pub use ema_grid_entries::{
 };
 pub use equation::EquationContext;
 pub use equation::{EquationExpr, EquationRewrite};
+pub use alternative_paper::scale_alternative_grid_tp;
 pub use exits::{
-    AdaptiveExitAction, AdaptiveExitInput, PaperOrderEngine, RiskTracker, adaptive_exit_decision,
-    exit_fill_accounting, exit_fill_accounting_signed,
+    AdaptiveExitAction, AdaptiveExitInput, PaperOrderEngine, RiskTracker, TP_EXECUTION_SCALE,
+    adaptive_exit_decision, exit_fill_accounting, exit_fill_accounting_signed, scale_tp_value,
 };
 pub use governor::{
     CpuTopology, GovernorState, ThermalStatus, apply_cooling_qos, check_thermal_status,

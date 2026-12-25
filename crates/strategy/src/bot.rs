@@ -3420,7 +3420,12 @@ impl PaperTradingBot {
                     Self::normalize_alt_allocation(winner.alternative_params.clone());
             }
             let persisted_winner = self.authorized_staged_result(&sym);
+            let has_valid_combined_alt = self
+                .active_alternative_params
+                .as_ref()
+                .is_some_and(|alt| alt.validate_for_promotion().is_ok());
             let paper_entry_authorized = backtester_winner.is_some()
+                || has_valid_combined_alt
                 || (config.as_ref().is_some_and(|config| {
                     // A qualified active paper strategy remains executable until
                     // explicitly superseded. Research age controls promotion of a

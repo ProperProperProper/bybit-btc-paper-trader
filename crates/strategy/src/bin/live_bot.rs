@@ -96,8 +96,8 @@ fn parse_args() -> Result<Option<Config>, String> {
     let mut tick_secs = 60_u64;
     let mut port = 8789_u16;
     let mut arm_live = false;
-    let mut max_notional_usd = 250.0_f64;
-    let mut max_daily_loss_usd = 25.0_f64;
+    let mut max_notional_usd = 0.0_f64;
+    let mut max_daily_loss_usd = 0.0_f64; // 0.0 = dynamic 20% of wallet balance
     let mut once = false;
 
     let mut args = std::env::args().skip(1);
@@ -606,9 +606,17 @@ async fn sync_and_reconcile_once(
         }
     };
 
+    let effective_max_daily_loss_usd = if max_daily_loss_usd > 0.0 {
+        max_daily_loss_usd
+    } else if let Some(wb) = wallet_balance.filter(|b| b.is_finite() && *b > 0.0) {
+        wb * 0.20
+    } else {
+        f64::INFINITY
+    };
+
     let mut circuit_tripped = false;
     if let Some(dpnl) = daily_pnl_opt {
-        if dpnl <= -max_daily_loss_usd {
+        if effective_max_daily_loss_usd.is_finite() && dpnl <= -effective_max_daily_loss_usd {
             circuit_tripped = true;
             if armed.swap(false, Ordering::SeqCst) {
                 append_audit_event(
@@ -616,7 +624,8 @@ async fn sync_and_reconcile_once(
                     "CIRCUIT_BREAKER",
                     serde_json::json!({
                         "daily_realized_pnl": dpnl,
-                        "max_daily_loss_usd": max_daily_loss_usd,
+                        "max_daily_loss_usd": effective_max_daily_loss_usd,
+                        "max_daily_loss_pct": 20.0,
                         "action": "DISARMED"
                     }),
                 );
@@ -632,6 +641,9 @@ async fn sync_and_reconcile_once(
 
     if let Ok(mut st) = live_state.write() {
         st.armed = armed.load(Ordering::SeqCst);
+        if effective_max_daily_loss_usd.is_finite() {
+            st.max_daily_loss_usd = effective_max_daily_loss_usd;
+        }
         st.circuit_breaker_tripped |= circuit_tripped;
         if let Some(dpnl) = daily_pnl_opt {
             st.daily_realized_pnl = dpnl;

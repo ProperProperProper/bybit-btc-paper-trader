@@ -14,7 +14,6 @@ struct Config {
     tick_secs: u64,
     port: u16,
     arm_live: bool,
-    max_notional_usd: f64,
     max_daily_loss_usd: f64,
     once: bool,
 }
@@ -50,7 +49,6 @@ struct LiveAccountState {
     armed: bool,
     live_enabled: bool,
     circuit_breaker_tripped: bool,
-    max_notional_usd: f64,
     max_daily_loss_usd: f64,
     daily_realized_pnl: f64,
     wallet_balance: Option<f64>,
@@ -64,12 +62,11 @@ struct LiveAccountState {
 }
 
 impl LiveAccountState {
-    fn new(armed: bool, max_notional_usd: f64, max_daily_loss_usd: f64) -> Self {
+    fn new(armed: bool, max_daily_loss_usd: f64) -> Self {
         Self {
             armed,
             live_enabled: armed,
             circuit_breaker_tripped: false,
-            max_notional_usd,
             max_daily_loss_usd,
             daily_realized_pnl: 0.0,
             wallet_balance: None,
@@ -96,7 +93,6 @@ fn parse_args() -> Result<Option<Config>, String> {
     let mut tick_secs = 60_u64;
     let mut port = 8789_u16;
     let mut arm_live = false;
-    let mut max_notional_usd = 0.0_f64;
     let mut max_daily_loss_usd = 0.0_f64; // 0.0 = dynamic 20% of wallet balance
     let mut once = false;
 
@@ -105,15 +101,14 @@ fn parse_args() -> Result<Option<Config>, String> {
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "usage: live_bot [--config-root PATH] [--tick-secs N] [--port PORT] [--arm-live] [--max-notional-usd USD] [--max-daily-loss-usd USD] [--once]\n\
+                    "usage: live_bot [--config-root PATH] [--tick-secs N] [--port PORT] [--arm-live] [--max-daily-loss-usd USD] [--once]\n\
                      \n\
                      Options:\n\
                      \x20 --config-root PATH        Runtime/state directory (default: {})\n\
                      \x20 --tick-secs N             Tick interval in seconds (default: 60)\n\
                      \x20 --port PORT               Local web GUI port (default: 8789)\n\
                      \x20 --arm-live                ARM real Bybit Mainnet order placement (default: disarmed dry-run)\n\
-                     \x20 --max-notional-usd USD    Hard cap per order notional in USD (default: 250.0)\n\
-                     \x20 --max-daily-loss-usd USD  Hard daily realized loss circuit breaker in USD (default: 25.0)\n\
+                     \x20 --max-daily-loss-usd USD  Hard daily realized loss circuit breaker in USD (default: 20% of wallet balance)\n\
                      \x20 --once                    Run one forced tick, sync Bybit account, and exit",
                     config_root.display()
                 );
@@ -145,17 +140,6 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--arm-live" => {
                 arm_live = true;
             }
-            "--max-notional-usd" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--max-notional-usd requires a number".to_string())?;
-                max_notional_usd = value
-                    .parse::<f64>()
-                    .map_err(|_| format!("invalid --max-notional-usd value: {value}"))?;
-                if !max_notional_usd.is_finite() || max_notional_usd <= 0.0 {
-                    return Err("--max-notional-usd must be positive".to_string());
-                }
-            }
             "--max-daily-loss-usd" => {
                 let value = args
                     .next()
@@ -179,7 +163,6 @@ fn parse_args() -> Result<Option<Config>, String> {
         tick_secs,
         port,
         arm_live,
-        max_notional_usd,
         max_daily_loss_usd,
         once,
     }))
@@ -217,7 +200,6 @@ fn compute_live_target_qty(
     leverage: Option<f64>,
     ref_price: f64,
     fallback_qty: f64,
-    _max_notional_usd: f64,
 ) -> f64 {
     if !ref_price.is_finite() || ref_price <= 0.0 {
         return 0.0;
@@ -563,6 +545,19 @@ async fn execute_or_dry_run_order(
     }
 }
 
+fn resolve_effective_max_daily_loss_usd(
+    max_daily_loss_usd: f64,
+    wallet_balance: Option<f64>,
+) -> f64 {
+    if max_daily_loss_usd.is_finite() && max_daily_loss_usd > 0.0 {
+        max_daily_loss_usd
+    } else if let Some(wb) = wallet_balance.filter(|b| b.is_finite() && *b > 0.0) {
+        wb * 0.20
+    } else {
+        f64::INFINITY
+    }
+}
+
 async fn sync_and_reconcile_once(
     config_root: &std::path::Path,
     client: &BybitClient,
@@ -572,7 +567,6 @@ async fn sync_and_reconcile_once(
     exec_lock: &Arc<tokio::sync::Mutex<()>>,
     last_strategy_qty: &Arc<RwLock<Option<(String, f64)>>>,
     tick_secs: u64,
-    max_notional_usd: f64,
     max_daily_loss_usd: f64,
 ) {
     let _guard = exec_lock.lock().await;
@@ -606,13 +600,8 @@ async fn sync_and_reconcile_once(
         }
     };
 
-    let effective_max_daily_loss_usd = if max_daily_loss_usd > 0.0 {
-        max_daily_loss_usd
-    } else if let Some(wb) = wallet_balance.filter(|b| b.is_finite() && *b > 0.0) {
-        wb * 0.20
-    } else {
-        f64::INFINITY
-    };
+    let effective_max_daily_loss_usd =
+        resolve_effective_max_daily_loss_usd(max_daily_loss_usd, wallet_balance);
 
     let mut circuit_tripped = false;
     if let Some(dpnl) = daily_pnl_opt {
@@ -795,7 +784,6 @@ async fn sync_and_reconcile_once(
                 leverage,
                 ref_price,
                 want_qty,
-                max_notional_usd,
             );
             if target_qty >= 0.001 {
                 if execute_or_dry_run_order(
@@ -859,14 +847,27 @@ async fn sync_and_reconcile_once(
                     match client.fetch_closed_pnl(50).await.and_then(|rows| {
                         compute_daily_realized_pnl(&rows).map_err(|e| anyhow::anyhow!(e))
                     }) {
-                        Ok(dpnl) if dpnl <= -max_daily_loss_usd => {
+                        Ok(dpnl)
+                            if effective_max_daily_loss_usd.is_finite()
+                                && dpnl <= -effective_max_daily_loss_usd =>
+                        {
                             armed.store(false, Ordering::SeqCst);
                             if let Ok(mut st) = live_state.write() {
                                 st.armed = false;
                                 st.circuit_breaker_tripped = true;
                                 st.daily_realized_pnl = dpnl;
                             }
-                            eprintln!("[live_bot FLIP ABORT] Daily loss ${dpnl:.2} breached -${max_daily_loss_usd:.2} after close — DISARMED");
+                            append_audit_event(
+                                config_root,
+                                "CIRCUIT_BREAKER",
+                                serde_json::json!({
+                                    "daily_realized_pnl": dpnl,
+                                    "max_daily_loss_usd": effective_max_daily_loss_usd,
+                                    "max_daily_loss_pct": 20.0,
+                                    "action": "DISARMED_AFTER_FLIP_CLOSE"
+                                }),
+                            );
+                            eprintln!("[live_bot FLIP ABORT] Daily loss ${dpnl:.2} breached -${effective_max_daily_loss_usd:.2} after close — DISARMED");
                             return;
                         }
                         Err(e) => {
@@ -920,7 +921,6 @@ async fn sync_and_reconcile_once(
                     leverage,
                     ref_price,
                     want_qty,
-                    max_notional_usd,
                 );
                 if target_qty >= 0.001 {
                     if execute_or_dry_run_order(
@@ -968,7 +968,6 @@ async fn sync_and_reconcile_once(
                         leverage,
                         ref_price,
                         want_qty,
-                        max_notional_usd,
                     );
                     let scale = snap
                         .positions
@@ -1327,8 +1326,8 @@ fn main() {
         "DISARMED (DRY-RUN — pass --arm-live to place real orders)"
     };
     println!(
-        "Starting live_bot | mode={} | max_notional=${:.2} | max_daily_loss=${:.2} | port={}",
-        mode_label, cfg.max_notional_usd, cfg.max_daily_loss_usd, cfg.port
+        "Starting live_bot | mode={} | max_daily_loss=${:.2} | port={}",
+        mode_label, cfg.max_daily_loss_usd, cfg.port
     );
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1338,11 +1337,7 @@ fn main() {
 
     let client = Arc::new(BybitClient::new());
     let armed = Arc::new(AtomicBool::new(cfg.arm_live));
-    let mut initial_state = LiveAccountState::new(
-        cfg.arm_live,
-        cfg.max_notional_usd,
-        cfg.max_daily_loss_usd,
-    );
+    let mut initial_state = LiveAccountState::new(cfg.arm_live, cfg.max_daily_loss_usd);
     initial_state.orders = load_recent_orders_from_audit(&cfg.config_root);
     initial_state.equity_history = load_recent_equity_from_audit(&cfg.config_root);
     let live_state = Arc::new(RwLock::new(initial_state));
@@ -1351,7 +1346,6 @@ fn main() {
         "STARTUP",
         serde_json::json!({
             "armed": cfg.arm_live,
-            "max_notional_usd": cfg.max_notional_usd,
             "max_daily_loss_usd": cfg.max_daily_loss_usd,
             "port": cfg.port,
             "audit_log": audit_log_path(&cfg.config_root).display().to_string()
@@ -1379,7 +1373,6 @@ fn main() {
             &exec_lock,
             &last_strategy_qty,
             cfg.tick_secs,
-            cfg.max_notional_usd,
             cfg.max_daily_loss_usd,
         ));
         if let Ok(st) = live_state.read() {
@@ -1415,7 +1408,6 @@ fn main() {
             &exec_lock,
             &last_strategy_qty,
             cfg.tick_secs,
-            cfg.max_notional_usd,
             cfg.max_daily_loss_usd,
         ));
         std::thread::sleep(Duration::from_secs(cfg.tick_secs));
@@ -1609,5 +1601,22 @@ mod tests {
             ..Default::default()
         });
         assert!(should_block_opening_weak_candle(&snap));
+    }
+
+    #[test]
+    fn live_bot_dynamic_daily_loss_and_95pct_sizing_edge_cases() {
+        // Default 0.0 uses 20% of wallet balance; missing/invalid wallet returns INFINITY
+        assert!((resolve_effective_max_daily_loss_usd(0.0, Some(1000.0)) - 200.0).abs() < 1e-9);
+        assert!(resolve_effective_max_daily_loss_usd(0.0, None).is_infinite());
+        assert!(resolve_effective_max_daily_loss_usd(0.0, Some(f64::NAN)).is_infinite());
+        // Explicit positive override is respected
+        assert!((resolve_effective_max_daily_loss_usd(50.0, Some(1000.0)) - 50.0).abs() < 1e-9);
+
+        // 95% wallet allocation * leverage / ref_price, rounded down to 0.001 BTC
+        let qty = compute_live_target_qty(Some(1000.0), Some(10.0), 100_000.0, 0.01);
+        assert!((qty - 0.095).abs() < 1e-9);
+        // Invalid ref_price returns 0.0
+        assert_eq!(compute_live_target_qty(Some(1000.0), Some(10.0), 0.0, 0.01), 0.0);
+        assert_eq!(compute_live_target_qty(Some(1000.0), Some(10.0), f64::NAN, 0.01), 0.0);
     }
 }

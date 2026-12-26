@@ -9,43 +9,6 @@ use tr_core::{Bar, Timeframe};
 
 pub const FROZEN_24H_SNAPSHOT: &str = "bybit-btcusdt-24h-completed";
 
-/// Resample complete, contiguous 5m source bars. A partial bucket is omitted.
-pub fn aggregate_5m_to_35m(bars: &[Bar]) -> Vec<Bar> {
-    let mut out = Vec::new();
-    let mut sorted = bars.to_vec();
-    sorted.sort_by_key(|b| b.ts);
-    let mut i = 0;
-    while i + 7 <= sorted.len() {
-        let chunk = &sorted[i..i + 7];
-        if chunk.windows(2).any(|w| w[1].ts - w[0].ts != 300) {
-            i += 1;
-            continue;
-        }
-        let bucket = chunk[0].ts.div_euclid(2100) * 2100;
-        if chunk
-            .iter()
-            .any(|b| b.ts != bucket + (b.ts - bucket) / 300 * 300)
-            || chunk[0].ts != bucket
-        {
-            i += 1;
-            continue;
-        }
-        out.push(Bar::new(
-            bucket,
-            chunk[0].open,
-            chunk
-                .iter()
-                .map(|b| b.high)
-                .fold(f64::NEG_INFINITY, f64::max),
-            chunk.iter().map(|b| b.low).fold(f64::INFINITY, f64::min),
-            chunk[6].close,
-            chunk.iter().map(|b| b.volume).sum(),
-        ));
-        i += 7;
-    }
-    out
-}
-
 pub struct BarCache {
     conn: Connection,
 }
@@ -65,15 +28,11 @@ pub struct FundingEvent {
     pub rate: f64,
 }
 
-/// The only market-data cache accepted by the Bybit BTC bot: real BTCUSDT linear 5m source
-/// bars and derived 35m strategy bars. The database is authoritative; callers should not
-/// make a strategy decision until this succeeds.
+/// The only market-data cache accepted by the Bybit BTC bot: real BTCUSDT linear
+/// production timeframe bars (`5m`, `15m`, `30m`). The database is authoritative;
+/// callers should not make a strategy decision until this succeeds.
 #[cfg(not(target_arch = "wasm32"))]
 impl BarCache {
-    pub fn persist_completed_35m(&mut self, bars: &[Bar]) -> Result<()> {
-        self.store(crate::bybit::BYBIT_SYMBOL, Timeframe::M30, bars)
-    }
-
     pub fn freeze_completed_24h(&mut self, bars: &[Bar]) -> Result<usize> {
         let mut completed: Vec<Bar> = bars
             .iter()
@@ -129,10 +88,6 @@ impl BarCache {
             anyhow::bail!("invalid BTCUSDT OHLCV data at {}", bar.ts);
         }
         Ok(())
-    }
-
-    pub fn purge_legacy_btc_5m_rows(&mut self) -> Result<usize> {
-        Ok(0)
     }
 
     pub fn store_bybit_btc_for_tf(&mut self, tf: Timeframe, bars: &[Bar]) -> Result<()> {
@@ -491,38 +446,7 @@ impl BarCache {
         Ok(bars)
     }
 
-    /// Aggregate and persist only complete canonical 35m buckets from persisted 5m data.
-    pub fn aggregate_and_store_35m(&mut self, source: &[Bar], now_ts: i64) -> Result<Vec<Bar>> {
-        let cutoff = now_ts.div_euclid(300) * 300;
-        let mut source = source.to_vec();
-        source.sort_by_key(|b| b.ts);
-        source.dedup_by_key(|b| b.ts);
-        let mut out = Vec::new();
-        for chunk in source.windows(7) {
-            let start = chunk[0].ts.div_euclid(2100) * 2100;
-            if chunk[0].ts != start
-                || chunk[6].ts != start + 1800
-                || chunk[6].ts + 300 > cutoff
-                || chunk.windows(2).any(|p| p[1].ts - p[0].ts != 300)
-            {
-                continue;
-            }
-            let mut bar = chunk[0];
-            for item in &chunk[1..] {
-                bar.high = bar.high.max(item.high);
-                bar.low = bar.low.min(item.low);
-                bar.close = item.close;
-                bar.volume += item.volume;
-            }
-            bar.ts = start;
-            out.push(bar);
-        }
-        out.dedup_by_key(|b| b.ts);
-        self.store(crate::bybit::BYBIT_SYMBOL, Timeframe::M35, &out)?;
-        Ok(out)
-    }
-
-    /// Atomically publishes the completed 24-hour 35m input. Readers never see a partial set.
+    /// Atomically publishes the completed 24-hour 30m input. Readers never see a partial set.
     pub fn freeze_24h_snapshot(
         &mut self,
         bars: &[Bar],

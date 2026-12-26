@@ -844,7 +844,7 @@ async function refresh(force = false) {
     const syncIso = fmtIso(la.last_sync_ts, true);
     const syncStr = syncIso === '--' ? '--' : syncIso.slice(11, 19) + ' UTC';
     document.getElementById('caps-info').textContent =
-      `Max Notional: $${Number(la.max_notional_usd || 0).toFixed(0)} · Max Daily Loss: $${Number(la.max_daily_loss_usd || 0).toFixed(0)} · Last Sync: ${syncStr}`;
+      `Max Daily Loss: $${Number(la.max_daily_loss_usd || 0).toFixed(0)} · Last Sync: ${syncStr}`;
 
     document.getElementById('wallet').textContent =
       typeof la.wallet_balance === 'number' ? `$${la.wallet_balance.toFixed(2)}` : '--';

@@ -63,11 +63,16 @@ pub fn evaluate_jepa_regime(bars: &[Bar]) -> Option<JepaRegimeSnapshot> {
     let mut log_vols = Vec::with_capacity(n);
 
     for (i, bar) in slice.iter().enumerate() {
-        log_vols.push((bar.volume.max(0.0) + 1.0).ln());
+        let vol = if bar.volume.is_finite() && bar.volume > 0.0 {
+            bar.volume
+        } else {
+            0.0
+        };
+        log_vols.push((vol + 1.0).ln());
         if i > 0 {
             let prev = slice[i - 1].close;
             let curr = bar.close;
-            let r = if prev > 0.0 && curr > 0.0 {
+            let r = if prev.is_finite() && curr.is_finite() && prev > 0.0 && curr > 0.0 {
                 (curr / prev).ln()
             } else {
                 0.0
@@ -103,9 +108,19 @@ pub fn evaluate_jepa_regime(bars: &[Bar]) -> Option<JepaRegimeSnapshot> {
         let local_vol = std_dev(window_rets, r_mean).max(1e-6);
         let ret_z = (r / local_vol).clamp(-4.0, 4.0);
 
-        let net_move = slice[i].close - slice[start].close;
+        let end_close = if slice[i].close.is_finite() { slice[i].close } else { 0.0 };
+        let start_close = if slice[start].close.is_finite() { slice[start].close } else { 0.0 };
+        let net_move = end_close - start_close;
         let path_len: f64 = (start + 1..=i)
-            .map(|k| (slice[k].close - slice[k - 1].close).abs())
+            .map(|k| {
+                let c_cur = slice[k].close;
+                let c_prev = slice[k - 1].close;
+                if c_cur.is_finite() && c_prev.is_finite() {
+                    (c_cur - c_prev).abs()
+                } else {
+                    0.0
+                }
+            })
             .sum();
         let eff = if path_len > 1e-12 {
             (net_move.abs() / path_len).clamp(0.0, 1.0)

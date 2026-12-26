@@ -327,6 +327,14 @@ fn should_block_opening_long(
     !reduce_only && is_buy && snapshot_is_downtrend(snap)
 }
 
+/// Defense-in-depth weak-candle gate for `live_bot`: returns `true` when the
+/// JEPA regime snapshot flags the latest candle as weak (`weak_candle == true`).
+/// Used only on opening / flip-open / scale-in paths; reduce-only closes are
+/// NEVER blocked.
+fn should_block_opening_weak_candle(snapshot: &tr_strategy::BotSnapshot) -> bool {
+    snapshot.jepa_regime.as_ref().is_some_and(|r| r.weak_candle)
+}
+
 fn desired_position_from_snapshot(snap: &tr_strategy::BotSnapshot) -> Result<Option<(bool, f64, f64)>, String> {
     let Some(pos) = snap.positions.get(BYBIT_SYMBOL).filter(|p| p.qty > 0.0) else {
         return Ok(None);
@@ -757,6 +765,19 @@ async fn sync_and_reconcile_once(
                 );
                 return;
             }
+            if should_block_opening_weak_candle(&snap) {
+                eprintln!("[live_bot BLOCKED_WEAK_CANDLE] Refused STRATEGY_ENTRY on weak candle");
+                append_audit_event(
+                    config_root,
+                    "BLOCKED_WEAK_CANDLE",
+                    serde_json::json!({
+                        "reason": "STRATEGY_ENTRY",
+                        "want_qty": want_qty,
+                        "jepa_regime": snap.jepa_regime.as_ref().map(|r| r.regime.as_str()),
+                    }),
+                );
+                return;
+            }
             let target_qty = compute_live_target_qty(
                 wallet_balance,
                 leverage,
@@ -869,6 +890,19 @@ async fn sync_and_reconcile_once(
                     );
                     return;
                 }
+                if should_block_opening_weak_candle(&snap) {
+                    eprintln!("[live_bot BLOCKED_WEAK_CANDLE] Refused STRATEGY_FLIP_OPEN on weak candle");
+                    append_audit_event(
+                        config_root,
+                        "BLOCKED_WEAK_CANDLE",
+                        serde_json::json!({
+                            "reason": "STRATEGY_FLIP_OPEN",
+                            "want_qty": want_qty,
+                            "jepa_regime": snap.jepa_regime.as_ref().map(|r| r.regime.as_str()),
+                        }),
+                    );
+                    return;
+                }
                 let target_qty = compute_live_target_qty(
                     wallet_balance,
                     leverage,
@@ -964,6 +998,18 @@ async fn sync_and_reconcile_once(
                             append_audit_event(
                                 config_root,
                                 "BLOCKED_LONG_IN_DOWNTREND",
+                                serde_json::json!({
+                                    "reason": "STRATEGY_SCALE_IN",
+                                    "delta_btc": (delta_lots as f64) / 1000.0,
+                                    "jepa_regime": snap.jepa_regime.as_ref().map(|r| r.regime.as_str()),
+                                }),
+                            );
+                            false
+                        } else if should_block_opening_weak_candle(&snap) {
+                            eprintln!("[live_bot BLOCKED_WEAK_CANDLE] Refused STRATEGY_SCALE_IN on weak candle");
+                            append_audit_event(
+                                config_root,
+                                "BLOCKED_WEAK_CANDLE",
                                 serde_json::json!({
                                     "reason": "STRATEGY_SCALE_IN",
                                     "delta_btc": (delta_lots as f64) / 1000.0,
@@ -1454,6 +1500,7 @@ mod tests {
             regime: "Trending-Up".to_string(),
             anomaly_alert: false,
             prediction_error: 0.1,
+            ..Default::default()
         });
         assert!(should_block_opening_short(false, false, &jepa_snap));
         assert!(!should_block_opening_short(true, false, &jepa_snap));
@@ -1474,6 +1521,7 @@ mod tests {
             regime: "Trending-Down".to_string(),
             anomaly_alert: false,
             prediction_error: 0.1,
+            ..Default::default()
         });
         assert!(!should_block_opening_short(false, false, &down_snap));
     }
@@ -1502,6 +1550,7 @@ mod tests {
             regime: "Trending-Down".to_string(),
             anomaly_alert: false,
             prediction_error: 0.1,
+            ..Default::default()
         });
         assert!(should_block_opening_long(true, false, &jepa_snap));
         assert!(!should_block_opening_long(false, false, &jepa_snap));
@@ -1522,7 +1571,31 @@ mod tests {
             regime: "Trending-Up".to_string(),
             anomaly_alert: false,
             prediction_error: 0.1,
+            ..Default::default()
         });
         assert!(!should_block_opening_long(true, false, &up_snap));
+    }
+
+    #[test]
+    fn live_bot_blocks_opening_on_weak_candle() {
+        let mut snap = make_snapshot_with_position(TradeDirection::Long, 0.01);
+
+        // None -> allowed
+        snap.jepa_regime = None;
+        assert!(!should_block_opening_weak_candle(&snap));
+
+        // weak_candle == false -> allowed
+        snap.jepa_regime = Some(tr_strategy::jepa_regime::JepaRegimeSnapshot {
+            weak_candle: false,
+            ..Default::default()
+        });
+        assert!(!should_block_opening_weak_candle(&snap));
+
+        // weak_candle == true -> blocked
+        snap.jepa_regime = Some(tr_strategy::jepa_regime::JepaRegimeSnapshot {
+            weak_candle: true,
+            ..Default::default()
+        });
+        assert!(should_block_opening_weak_candle(&snap));
     }
 }

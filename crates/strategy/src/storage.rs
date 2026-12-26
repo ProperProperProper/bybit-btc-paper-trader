@@ -1,9 +1,7 @@
-use crate::equation::EquationRewrite;
 use crate::model::{
     BacktestResult, DEFAULT_TESTING_BALANCE, STRATEGY_INTERVALS, StrategyParams, SymbolPaperConfig,
     TradingSystemConfig, is_promotion_eligible, normalize_strategy_interval,
 };
-use crate::parity::{ReplayManifest, ResultLedger, ResultLedgerKind};
 use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
@@ -701,82 +699,6 @@ pub fn finish_research_task(
     Ok(c.execute("UPDATE research_tasks SET status=?1,updated_at=unixepoch(),error=?2,result_manifest_ref=?3 WHERE id=?4 AND status='running'",params![status.text(),error,manifest,id])?==1)
 }
 
-/// Append an immutable machine-readable manifest for a completed replay.
-/// Reusing a run id is rejected: evidence must never be silently overwritten.
-pub fn save_replay_manifest(root: &Path, manifest: &ReplayManifest) -> Result<()> {
-    let json = serde_json::to_string_pretty(manifest)?;
-    let conn = open_param_db(root)?;
-    let inserted = conn.execute(
-        "INSERT OR IGNORE INTO research_runs(run_id,symbol,interval,scored_start_ts,scored_end_ts,input_rows,scored_rows,expected_scored_rows,data_hash,manifest_json,created_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-        params![manifest.run_id, manifest.symbol, manifest.interval_minutes as i64,
-            manifest.scored_start_ts, manifest.scored_end_ts, manifest.input_rows as i64,
-            manifest.scored_rows as i64, manifest.expected_scored_rows as i64,
-            manifest.data_hash, json, manifest.created_at_ts],
-    )?;
-    if inserted == 0 {
-        anyhow::bail!("research run id already exists: {}", manifest.run_id);
-    }
-    let dir = root.join("strategies").join(symbol_slug(&manifest.symbol));
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(
-        dir.join(format!("replay_manifest_{}.json", manifest.run_id)),
-        &json,
-    )?;
-    Ok(())
-}
-
-/// Persist each result domain independently.  A live-paper report can never
-/// overwrite in-sample or chronological-validation evidence.
-pub fn save_result_ledger(root: &Path, ledger: &ResultLedger) -> Result<()> {
-    ledger
-        .validate()
-        .map_err(|error| anyhow::anyhow!("invalid result ledger: {error}"))?;
-    let dir = root.join("result_ledgers");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(ledger.metadata.ledger_kind.file_name());
-    std::fs::write(path, serde_json::to_vec_pretty(ledger)?)?;
-    Ok(())
-}
-
-/// Convenience writer for discovery/research results. Validation and paper
-/// callers must provide their own explicit ledger kind and run provenance;
-/// they must not be silently downgraded into this ledger.
-pub fn save_in_sample_result_ledger(
-    root: &Path,
-    result: &BacktestResult,
-    run_id: &str,
-) -> Result<()> {
-    let metadata = crate::parity::ResultLedgerMetadata {
-        schema_version: 1,
-        ledger_kind: ResultLedgerKind::InSample,
-        run_id: run_id.to_string(),
-        candidate_fingerprint: candidate_fingerprint(
-            &result.symbol,
-            result.interval,
-            &result.params,
-        ),
-        symbol: result.symbol.clone(),
-        interval_minutes: result.interval,
-        source_start_ts: None,
-        source_end_ts: None,
-        scored_start_ts: None,
-        scored_end_ts: None,
-        source_data_hash: "unspecified".to_string(),
-        created_at_ts: chrono::Utc::now().timestamp(),
-        parent_run_id: None,
-    };
-    let ledger = ResultLedger::from_result(metadata, result.clone(), DEFAULT_TESTING_BALANCE)
-        .map_err(|error| anyhow::anyhow!(error))?;
-    save_result_ledger(root, &ledger)
-}
-
-pub fn load_result_ledger(root: &Path, kind: ResultLedgerKind) -> Option<ResultLedger> {
-    let path = root.join("result_ledgers").join(kind.file_name());
-    let ledger = serde_json::from_slice::<ResultLedger>(&std::fs::read(path).ok()?).ok()?;
-    (ledger.metadata.ledger_kind == kind && ledger.validate().is_ok()).then_some(ledger)
-}
-
 /// Upserts actual Bybit fills by execution ID; repeated polling is idempotent.
 pub fn save_live_execution_fills(root: &Path, fills: &[LiveExecutionFill]) -> Result<()> {
     let mut conn = open_param_db(root)?;
@@ -927,37 +849,6 @@ pub fn save_winning_strategy(
             source,
             serde_json::to_string(&res.params)?,
             serde_json::to_string(res)?
-        ],
-    )?;
-    Ok(())
-}
-
-/// Durable append-only record for an equation rewrite that passed the
-/// canonical full-window promotion gate. The rewrite and its search evidence
-/// are stored separately from the legacy parameter winner schema so old
-/// loaders cannot accidentally activate an equation as ordinary parameters.
-pub fn save_equation_winning_strategy(
-    root: &Path,
-    symbol: &str,
-    rewrite: &EquationRewrite,
-    result: &BacktestResult,
-    evidence_json: &str,
-    rank: usize,
-    source: &str,
-) -> Result<()> {
-    let conn = open_param_db(root)?;
-    conn.execute(
-        "INSERT INTO equation_winning_strategies(symbol,interval,strategy_id,rank,source,rewrite_json,result_json,evidence_json,created_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,unixepoch())",
-        params![
-            symbol,
-            result.interval as i64,
-            rewrite.strategy_id,
-            rank as i64,
-            source,
-            serde_json::to_string(rewrite)?,
-            serde_json::to_string(result)?,
-            evidence_json,
         ],
     )?;
     Ok(())
@@ -1346,17 +1237,6 @@ type StatsCacheMap = HashMap<(PathBuf, String), (Instant, Option<BacktestStatsRe
 static STATS_CACHE: OnceLock<Mutex<StatsCacheMap>> = OnceLock::new();
 
 pub fn save_backtest_stats(root: &Path, symbol: &str, res: &BacktestResult) -> Result<()> {
-    // Keep the legacy dashboard cache, but also persist an explicit discovery
-    // ledger. Validation and live-paper paths use their own APIs and cannot
-    // overwrite this record.
-    let _ = save_in_sample_result_ledger(
-        root,
-        res,
-        &format!(
-            "in-sample-{}",
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        ),
-    );
     let slug = symbol_slug(symbol);
     let dir = root.join("strategies").join(&slug);
     std::fs::create_dir_all(&dir)?;

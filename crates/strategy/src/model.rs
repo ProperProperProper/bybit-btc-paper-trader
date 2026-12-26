@@ -568,14 +568,6 @@ pub struct BacktestResult {
 }
 
 impl BacktestResult {
-    /// Gross trading PnL, execution costs, and funding carry. Telemetry only;
-    /// this deliberately does not alter candidate eligibility or promotion.
-    pub fn pnl_decomposition(&self) -> crate::derivatives::PnlDecomposition {
-        crate::derivatives::PnlDecomposition::from_result(self)
-    }
-}
-
-impl BacktestResult {
     /// Forced liquidation is a hard replay failure. A result that contains a
     /// liquidation must never be promoted, even if later trades recover its
     /// net return or reported drawdown.

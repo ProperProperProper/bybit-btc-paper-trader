@@ -32,12 +32,6 @@ use std::time::Duration;
 use tr_core::Bar;
 
 const RESEARCH_REFRESH_SECS: i64 = 86_400;
-// Synchronous staged replay is bounded by the per-stage candidate budget, but
-// it still needs more than the old 45-second watchdog on slower/thermally
-// constrained machines. This is a terminal wall-clock guard, not a strategy
-// or safety bypass; the worker remains quarantined if it exceeds it.
-#[allow(dead_code)]
-const RESEARCH_WORKER_TIMEOUT_SECS: u64 = 180;
 
 fn research_refresh_due(last_attempted_ts: i64, now_ts: i64) -> bool {
     last_attempted_ts <= 0 || now_ts.saturating_sub(last_attempted_ts) >= RESEARCH_REFRESH_SECS
@@ -59,7 +53,6 @@ fn bounded_tf_delta_range(last_ts: i64, now_ts: i64, step: i64) -> Option<(i64, 
 }
 
 #[derive(Debug, Default)]
-#[allow(dead_code)]
 struct OptimizationRuntime {
     inflight: AtomicBool,
     /// True while the detached OS worker thread still exists.  `inflight` is
@@ -67,32 +60,14 @@ struct OptimizationRuntime {
     /// timed-out cycle is no longer active; this second guard prevents a new
     /// cycle from overlapping the old synchronous worker before it exits.
     worker_active: AtomicBool,
-    /// Generation that owns `worker_active`; a late worker cannot clear a
-    /// newer worker's liveness flag.
-    worker_active_generation: AtomicU64,
     /// PID of the currently owned forked research child.
     #[cfg(unix)]
     child_pid: Mutex<Option<libc::pid_t>>,
-    /// Set by the bounded worker watchdog. A timed-out worker may finish later
-    /// because synchronous research cannot be force-killed; its result must not
-    /// overwrite the terminal failure or be treated as promotion evidence.
-    timed_out: AtomicBool,
-    /// Monotonic ownership token for the current worker. Incrementing this
-    /// quarantines an old worker: it may unwind, but it can no longer publish
-    /// telemetry, evidence, or promotion state for a newer cycle.
-    generation: AtomicU64,
     completed: AtomicU64,
     /// Unix timestamp of the last completed cycle, shared with the worker clone.
     completed_at_ts: AtomicU64,
     /// Unix timestamp of the last attempted research cycle.
     attempted_at_ts: AtomicU64,
-    /// Latest completed candle observed by JEPA and not yet consumed by a
-    /// research trigger.
-    pending_completed_data_ts: AtomicU64,
-    /// Latest completed candle consumed by a research trigger.
-    triggered_completed_data_ts: AtomicU64,
-    /// Unix timestamp after which a failed research cycle may be retried.
-    retry_after_ts: AtomicU64,
     /// Human-readable state from the detached research worker, surfaced by the UI bot.
     status: Mutex<String>,
 }
@@ -137,7 +112,6 @@ fn can_act_on_completed_bar(last_traded_bar_time: Option<i64>, completed_bar_tim
 /// only selects which already-computed directional path the paper bot may use.
 /// In particular, Neutral never opens a position, and this long project never
 /// treats a short mode as permission to synthesize a long entry.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaperDirectionMode {
     Neutral,
@@ -317,16 +291,6 @@ struct PersistedPaperState {
     #[serde(default)]
     last_research_trigger_data_ts: Option<i64>,
     status_message: String,
-}
-
-/// A qualified staged winner waiting for a safe activation boundary. The
-/// complete report and baseline are retained so retry never re-runs or
-/// reconstructs evidence from a different research result.
-#[allow(dead_code)]
-fn load_best_historical_alternative_winner(
-    _config_root: &std::path::Path,
-) -> Option<AlternativeGridParams> {
-    None
 }
 
 #[derive(Debug, Clone)]
@@ -605,9 +569,6 @@ pub struct PaperTradingBot {
     pub staged_evidence_hash: Option<String>,
     campaign_account: Option<CampaignAccount>,
     research_worker: bool,
-    /// Detached-worker ownership token; never persisted.
-    #[allow(dead_code)]
-    research_generation: Option<u64>,
     pub session_phase: MarketSessionPhase,
     pub running: bool,
     /// Active positions tracked by symbol. Invariant: at most ONE BTCUSDT position globally.
@@ -784,46 +745,8 @@ impl PaperTradingBot {
     /// recording the failure must happen even when recovery itself fails.
     pub fn record_research_failure(&mut self, _error: impl Into<String>) {}
 
-    /// A worker returning `Ok(())` is not sufficient evidence of success: the
-    /// staged lifecycle must also have published a terminal phase. This closes
-    /// the gap where a detached worker exits cleanly but leaves `RUNNING`
-    /// telemetry and no candidates/error for the next paper tick.
-    fn reconcile_worker_terminal_publication(&mut self, cycle_succeeded: bool) -> bool {
-        let _ = cycle_succeeded;
-        false
-    }
-
-    fn prepare_admitted_research_worker(worker: &mut Self, force: bool) {
-        worker.last_backtest_completed_ts = None;
-        if force {
-            worker.pending_full_universe_test = true;
-        }
-    }
-
     pub fn research_inflight(&self) -> bool {
         self.optimization_runtime.inflight.load(Ordering::Acquire)
-    }
-
-    #[cfg(unix)]
-    fn clear_dead_research_owner(&self) {
-        let dead = self
-            .optimization_runtime
-            .child_pid
-            .lock()
-            .ok()
-            .and_then(|pid| *pid)
-            .is_some_and(|pid| unsafe { libc::kill(pid, 0) } != 0);
-        if dead {
-            if let Ok(mut pid) = self.optimization_runtime.child_pid.lock() {
-                *pid = None;
-            }
-            self.optimization_runtime
-                .worker_active
-                .store(false, Ordering::Release);
-            self.optimization_runtime
-                .inflight
-                .store(false, Ordering::Release);
-        }
     }
 
     /// Terminate the isolated research child and wait until its coordinator
@@ -897,7 +820,6 @@ impl PaperTradingBot {
             staged_evidence_hash: None,
             campaign_account: None,
             research_worker: false,
-            research_generation: None,
             session_phase: MarketSessionPhase::OpenSessionActive,
             running: true,
             positions: HashMap::new(),

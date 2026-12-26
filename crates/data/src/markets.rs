@@ -140,11 +140,6 @@ impl Markets {
     pub fn production_candles_for_tf(bars: &[Bar], tf: Timeframe, now: i64) -> Result<Vec<Bar>> {
         Self::completed_for_tf(bars, tf, now)
     }
-
-    #[allow(dead_code)]
-    fn production_candles(bars: &[Bar], now: i64) -> Result<Vec<Bar>> {
-        Self::production_candles_for_tf(bars, PRODUCTION_STRATEGY_TIMEFRAME, now)
-    }
 }
 
 #[async_trait]

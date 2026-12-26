@@ -62,14 +62,19 @@ pub struct AuditFinding {
 pub fn audit(input: SelfAuditInput<'_>) -> Vec<AuditFinding> {
     let mut findings = Vec::new();
     if input.valid_candle_count != input.candle_count {
-        findings.push(finding(
-            AuditFault::UncleanData,
+        let detail = if input.valid_candle_count > input.candle_count {
+            format!(
+                "valid candle count ({}) exceeds total candle count ({})",
+                input.valid_candle_count, input.candle_count
+            )
+        } else {
             format!(
                 "{} of {} candles failed runtime OHLC validation",
-                input.candle_count - input.valid_candle_count,
+                input.candle_count.saturating_sub(input.valid_candle_count),
                 input.candle_count
-            ),
-        ));
+            )
+        };
+        findings.push(finding(AuditFault::UncleanData, detail));
     }
     if !input.jepa_mean_error.is_finite() || !input.jepa_regime_bias.is_finite() {
         findings.push(finding(

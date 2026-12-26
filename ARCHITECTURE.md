@@ -5,9 +5,9 @@
 ```mermaid
 flowchart LR
     subgraph BT["Backtester / Strategy Finder (bybit-btc-backtester :8788)"]
-        JEPA["JEPA / AI & Strategy Explorer"] -->|"finds winner & best params"| WIN["s.report & learned_strategies.json"]
-        MATH["alternative_grid.rs<br/>(Shared Pure Math Library)"]
-        JEPA -->|"saves formulas"| MATH
+        JEPA["DeepTemporalTransformerJEPA v2<br/>& Multi-Timeframe Explorer (5m/15m/30m)"] -->|"per-interval staged selection +<br/>highest-WR cross-interval winner"| WIN["s.report (BACKTESTER_COMBINED_LS)"]
+        MATH["alternative_grid.rs<br/>(Shared Pure Math + Weak-Candle Filter)"]
+        JEPA -->|"optimizes params"| MATH
         API["GET /results & GET /signal"] --> WIN
         API --> MATH
     end
@@ -36,21 +36,21 @@ sequenceDiagram
     participant MATH as alternative_grid.rs (Shared)
     participant PT as Paper Trader (:8787)
 
-    Note over BT,MATH: JEPA/AI explores & saves pure math + best params
+    Note over BT,MATH: Multi-timeframe (5m/15m/30m) staged selection + highest-WR cross-interval winner (Combined Long+Short only, no BBO)
     loop Every 60s Tick
         PT->>BT: GET /results
         alt No Open Position
-            PT->>PT: Switch to new winning strategy & params
+            PT->>PT: Switch to new winning combined strategy & params
         else Open Position
             PT->>PT: Keep current strategy until flat
         end
         PT->>BT: GET /signal
         alt Backtester Available
-            BT->>MATH: Evaluate winning formula on completed 30m bars (Long or Short)
-            BT-->>PT: { buy_signal, close_signal, direction, bar_time }
+            BT->>MATH: Evaluate winning combined formula on completed bars (5m/15m/30m)
+            BT-->>PT: { buy_signal, long_signal, short_signal, close_signal, combined_active, bar_time }
         else Fallback
             PT->>MATH: Evaluate shared formula locally
         end
-        PT->>PT: Execute paper buy/sell in state.sqlite3
+        PT->>PT: Execute paper buy/sell at current_price (no BBO) in state.sqlite3
     end
 ```

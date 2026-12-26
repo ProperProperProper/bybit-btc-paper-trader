@@ -276,7 +276,7 @@ function renderStrategyChart(s) {
   const metaEl = document.getElementById('chart-meta');
   const candles = Array.isArray(snap.chart_candles) ? snap.chart_candles : [];
   const sym = snap.active_symbol || 'BTCUSDT';
-  const iv = snap.active_interval || 30;
+  const iv = Number(snap.active_interval) > 0 ? Number(snap.active_interval) : 30;
   const fP = snap.chart_ema_fast_period || '--';
   const sP = snap.chart_ema_slow_period || '--';
   if (metaEl) metaEl.textContent = `${sym} · ${iv}m · EMA(${fP}/${sP}) · ${candles.length} bars`;
@@ -838,8 +838,9 @@ async function refresh(force = false) {
     runBadge.textContent = s.running ? 'RUNNING' : 'STOPPED';
     runBadge.className = 'badge ' + (s.running ? 'ok' : 'warn');
 
+    const activeIv = Number(s.active_interval) > 0 ? Number(s.active_interval) : '--';
     document.getElementById('status').textContent =
-      `${s.active_symbol || 'BTCUSDT'} (${s.active_interval || 30}m) · ${s.status_message || ''}${la.last_error ? ' · ERR: ' + la.last_error : ''}`;
+      `${s.active_symbol || 'BTCUSDT'} (${activeIv}m) · ${s.status_message || ''}${la.last_error ? ' · ERR: ' + la.last_error : ''}`;
     const syncIso = fmtIso(la.last_sync_ts, true);
     const syncStr = syncIso === '--' ? '--' : syncIso.slice(11, 19) + ' UTC';
     document.getElementById('caps-info').textContent =
@@ -862,15 +863,18 @@ async function refresh(force = false) {
       la.circuit_breaker_tripped ? 'CIRCUIT BREAKER TRIPPED (DISARMED)' : 'Circuit breaker: OK';
     breakerEl.className = la.circuit_breaker_tripped ? 'sub neg' : 'sub';
 
-    if (la.position && la.position.qty > 0) {
-      document.getElementById('live-pos').textContent = `${la.position.side} ${Number(la.position.qty).toFixed(3)} BTC`;
-      document.getElementById('live-pos-detail').textContent = `Entry $${Number(la.position.entry_price).toFixed(2)}`;
+    if (la.position && Number(la.position.qty) > 0) {
+      const lQty = Number(la.position.qty);
+      const lEntry = Number(la.position.entry_price);
+      document.getElementById('live-pos').textContent = `${la.position.side || '--'} ${Number.isFinite(lQty) ? lQty.toFixed(3) : '--'} BTC`;
+      document.getElementById('live-pos-detail').textContent = `Entry ${Number.isFinite(lEntry) ? '$' + lEntry.toFixed(2) : '--'}`;
     } else {
       document.getElementById('live-pos').textContent = 'Flat';
       document.getElementById('live-pos-detail').textContent = 'No open position';
     }
 
-    const p = s.positions && s.positions.BTCUSDT;
+    const activeSym = s.active_symbol || 'BTCUSDT';
+    const p = s.positions && (s.positions[activeSym] || Object.values(s.positions)[0]);
     if (p && Number(p.qty) > 0) {
       const dir = String((p.strategy_snapshot && p.strategy_snapshot.params && p.strategy_snapshot.params.direction) || '').toUpperCase();
       const dirLabel = dir.includes('SHORT') ? 'SHORT' : (dir.includes('LONG') ? 'LONG' : 'UNKNOWN');
@@ -893,10 +897,11 @@ async function refresh(force = false) {
     document.getElementById('orders-body').innerHTML = orders.length
       ? orders.map(o => {
           const iso = fmtIso(o.ts, true);
+          const oQty = Number(o.qty);
           return `<tr>
           <td>${iso === '--' ? '--' : iso.slice(11, 19) + ' UTC'}</td>
           <td>${esc(o.side)}</td>
-          <td>${Number(o.qty).toFixed(3)}</td>
+          <td>${Number.isFinite(oQty) ? oQty.toFixed(3) : '--'}</td>
           <td>${o.reduce_only ? 'YES' : 'NO'}</td>
           <td>${o.dry_run ? 'DRY-RUN' : 'LIVE'}</td>
           <td>${esc(o.status)}</td>

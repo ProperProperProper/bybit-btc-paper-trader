@@ -34,11 +34,13 @@ fn is_bybit_btc_symbol(symbol: &str) -> bool {
     )
 }
 
-/// BTC paper data has one production timeframe. Enforce it at the provider
-/// boundary as well as in the UI: callers such as chart paging and restored
-/// preferences must not reintroduce any non-production interval.
-fn btc_timeframe(_requested: Timeframe) -> Timeframe {
-    PRODUCTION_STRATEGY_TIMEFRAME
+/// BTC paper data supports canonical 5m, 15m, and 30m production timeframes.
+fn btc_timeframe(requested: Timeframe) -> Timeframe {
+    if crate::bybit::is_production_timeframe(requested) {
+        requested
+    } else {
+        PRODUCTION_STRATEGY_TIMEFRAME
+    }
 }
 
 pub struct Markets {
@@ -62,26 +64,23 @@ impl Markets {
         })
     }
 
-    fn cache_store(&self, bars: &[Bar]) -> Result<()> {
+    fn cache_store(&self, tf: Timeframe, bars: &[Bar]) -> Result<()> {
         if bars.is_empty() {
             return Ok(());
         }
         if let Ok(mut guard) = self.cache.lock()
             && let Some(cache) = guard.as_mut()
         {
-            // Use the BTC-specific writer so every ingestion path applies the
-            // rolling retention window and rejects future/non-5m rows.
-            return cache.store_bybit_btc_5m(bars);
+            return cache.store_bybit_btc_for_tf(tf, bars);
         }
         bail!("Bybit BTCUSDT SQLite cache is unavailable")
     }
 
-    fn completed_5m(bars: &[Bar], now: i64) -> Result<Vec<Bar>> {
-        let cutoff = now.div_euclid(1800) * 1800;
+    fn completed_for_tf(bars: &[Bar], tf: Timeframe, now: i64) -> Result<Vec<Bar>> {
+        let step = tf.seconds();
+        let cutoff = now.div_euclid(step) * step;
         let mut out: Vec<Bar> = bars.iter().copied().filter(|bar| bar.ts < cutoff).collect();
         out.sort_by_key(|bar| bar.ts);
-        // Keep the newest snapshot for a duplicated timestamp; websocket and
-        // REST recovery can legitimately overlap while a candle is settling.
         let mut deduped: Vec<Bar> = Vec::with_capacity(out.len());
         for bar in out {
             if let Some(previous) = deduped.last_mut()
@@ -93,11 +92,15 @@ impl Markets {
             }
         }
         let out = deduped;
-        ensure!(!out.is_empty(), "Bybit returned no completed 30m candles");
+        ensure!(
+            !out.is_empty(),
+            "Bybit returned no completed {} candles",
+            tf.label()
+        );
         ensure!(
             out.iter().all(|bar| {
                 bar.ts >= 0
-                    && bar.ts % 1800 == 0
+                    && bar.ts % step == 0
                     && bar.open.is_finite()
                     && bar.high.is_finite()
                     && bar.low.is_finite()
@@ -112,27 +115,35 @@ impl Markets {
                     && bar.low <= bar.close
                     && bar.volume >= 0.0
             }),
-            "Bybit 30m candles contain invalid OHLCV data"
+            "Bybit {} candles contain invalid OHLCV data",
+            tf.label()
         );
         for pair in out.windows(2) {
             ensure!(
-                pair[1].ts - pair[0].ts == 1800,
-                "Bybit 30m candle gap: {} to {}",
+                pair[1].ts - pair[0].ts == step,
+                "Bybit {} candle gap: {} to {}",
+                tf.label(),
                 pair[0].ts,
                 pair[1].ts
             );
         }
         let latest = out.last().expect("checked non-empty").ts;
         ensure!(
-            cutoff - latest <= 3600,
-            "Bybit 30m candles are stale by {} seconds",
+            cutoff - latest <= 2 * step,
+            "Bybit {} candles are stale by {} seconds",
+            tf.label(),
             cutoff - latest
         );
         Ok(out)
     }
 
+    pub fn production_candles_for_tf(bars: &[Bar], tf: Timeframe, now: i64) -> Result<Vec<Bar>> {
+        Self::completed_for_tf(bars, tf, now)
+    }
+
+    #[allow(dead_code)]
     fn production_candles(bars: &[Bar], now: i64) -> Result<Vec<Bar>> {
-        Self::completed_5m(bars, now)
+        Self::production_candles_for_tf(bars, PRODUCTION_STRATEGY_TIMEFRAME, now)
     }
 }
 
@@ -152,20 +163,17 @@ impl MarketData for Markets {
         if !is_bybit_btc_symbol(symbol) {
             bail!("only Bybit BTCUSDT perpetual data is enabled")
         }
-        let bars_5m = self.bybit.fetch_trailing_5m_candles().await?;
-        self.cache_store(&bars_5m)?;
-        let bars_5m = end.map_or(bars_5m.clone(), |end_ts| {
-            bars_5m.into_iter().filter(|b| b.ts < end_ts).collect()
-        });
         let tf = btc_timeframe(tf);
-        let candles = if tf == PRODUCTION_STRATEGY_TIMEFRAME {
-            Self::production_candles(
-                &bars_5m,
-                end.unwrap_or_else(|| chrono::Utc::now().timestamp()),
-            )?
-        } else {
-            unreachable!("BTC provider timeframe must remain production timeframe")
-        };
+        let raw_bars = self.bybit.fetch_trailing_candles_for_tf(tf).await?;
+        self.cache_store(tf, &raw_bars)?;
+        let raw_bars = end.map_or(raw_bars.clone(), |end_ts| {
+            raw_bars.into_iter().filter(|b| b.ts < end_ts).collect()
+        });
+        let candles = Self::production_candles_for_tf(
+            &raw_bars,
+            tf,
+            end.unwrap_or_else(|| chrono::Utc::now().timestamp()),
+        )?;
         Ok(clip(candles, None, limit))
     }
 
@@ -191,25 +199,20 @@ impl MarketData for Markets {
         }
         let client = self.bybit.clone();
         let cache_path = self.cache_path.clone();
-        let _tf = btc_timeframe(tf);
+        let tf = btc_timeframe(tf);
+        let required_bars = crate::bybit::required_bars_for_tf(tf);
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
-            // Seed the local resampler so a higher-timeframe candle starts with
-            // the complete history already available, then keep replacing the
-            // forming aggregate as each Bybit 5m event arrives.
-            // Do not start a live resampler with an empty seed. On a fresh
-            // start that would make the 35m feed appear healthy while it
-            // silently waits for a full bucket of websocket bars.
             let mut seed_backoff = std::time::Duration::from_secs(1);
             let mut seed_attempts = 0;
-            let mut m5_bars = 'seed: loop {
+            let mut tf_bars = 'seed: loop {
                 if tx.is_closed() {
                     return;
                 }
                 seed_attempts += 1;
                 let seed_res = tokio::select! {
                     _ = tx.closed() => return,
-                    res = client.fetch_recent_5m_candles(crate::REQUIRED_FIVE_MINUTE_BARS) => res,
+                    res = client.fetch_recent_candles_for_tf(tf, required_bars) => res,
                 };
                 match seed_res {
                     Ok(bars) if !bars.is_empty() => break 'seed bars,
@@ -250,29 +253,37 @@ impl MarketData for Markets {
                         None => break,
                     },
                 };
-                if let BybitWsEvent::Kline { bar, confirm } = event {
-                    match m5_bars.binary_search_by_key(&bar.ts, |b| b.ts) {
-                        Ok(index) => m5_bars[index] = bar,
-                        Err(index) => m5_bars.insert(index, bar),
+                if let BybitWsEvent::Kline {
+                    tf: event_tf,
+                    bar,
+                    confirm,
+                } = event
+                    && event_tf == tf
+                {
+                    match tf_bars.binary_search_by_key(&bar.ts, |b| b.ts) {
+                        Ok(index) => tf_bars[index] = bar,
+                        Err(index) => tf_bars.insert(index, bar),
                     }
-                    if m5_bars.len() > 1_440 {
-                        let drop_count = m5_bars.len() - 1_440;
-                        m5_bars.drain(..drop_count);
+                    let max_len = required_bars.max(1_440);
+                    if tf_bars.len() > max_len {
+                        let drop_count = tf_bars.len() - max_len;
+                        tf_bars.drain(..drop_count);
                     }
                     let now = chrono::Utc::now().timestamp();
-                    let completed = match Self::production_candles(&m5_bars, now) {
+                    let completed = match Self::production_candles_for_tf(&tf_bars, tf, now) {
                         Ok(bars) => Some(bars),
                         Err(error) => {
-                            tracing::warn!(%error, "Bybit live-feed 5m bars unusable; re-seeding");
+                            tracing::warn!(%error, tf = tf.label(), "Bybit live-feed bars unusable; re-seeding");
                             let reseed = tokio::select! {
                                 _ = tx.closed() => break,
-                                res = client.fetch_recent_5m_candles(crate::REQUIRED_FIVE_MINUTE_BARS) => res,
+                                res = client.fetch_recent_candles_for_tf(tf, required_bars) => res,
                             };
                             match reseed {
                                 Ok(fresh) if !fresh.is_empty() => {
-                                    m5_bars = fresh;
-                                    Self::production_candles(
-                                        &m5_bars,
+                                    tf_bars = fresh;
+                                    Self::production_candles_for_tf(
+                                        &tf_bars,
+                                        tf,
                                         chrono::Utc::now().timestamp(),
                                     )
                                     .ok()
@@ -289,8 +300,7 @@ impl MarketData for Markets {
                         }
                     };
                     if let Some(aggregate) = completed.and_then(|bars| bars.into_iter().next_back())
-                        && (confirm
-                            || bar.ts >= aggregate.ts + PRODUCTION_STRATEGY_TIMEFRAME.seconds())
+                        && (confirm || bar.ts >= aggregate.ts + tf.seconds())
                         && last_completed_ts != Some(aggregate.ts)
                     {
                         last_completed_ts = Some(aggregate.ts);

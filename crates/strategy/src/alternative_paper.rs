@@ -8,8 +8,8 @@
 //! submitted through the existing paper-only order boundary.
 
 use crate::alternative_grid::{
-    AlternativeGridEvent, AlternativeGridOpenPosition, AlternativeGridParams, GridConstruction,
-    GridExitFamily, run_alternative_grid_event_stream_range_incremental,
+    AlternativeGridEvent, AlternativeGridOpenPosition, AlternativeGridParams, GridExitFamily,
+    run_alternative_grid_event_stream_range_incremental,
 };
 use crate::exits::scale_tp_value;
 use crate::model::Trade;
@@ -55,6 +55,7 @@ pub enum AlternativePaperAction {
 #[derive(Debug, Clone)]
 pub struct AlternativePaperAdapter {
     params: AlternativeGridParams,
+    interval_minutes: usize,
     capital: f64,
     allocation: f64,
     slippage_bps: f64,
@@ -68,19 +69,22 @@ pub struct AlternativePaperAdapter {
     last_event_cursor: (i64, usize),
 }
 
-fn validate_completed_35m_candles(candles: &[Bar]) -> Result<(), String> {
+fn validate_completed_candles(candles: &[Bar], interval_minutes: usize) -> Result<(), String> {
+    let step = (interval_minutes.max(1) as i64) * 60;
     if candles.len() < 2 || candles.windows(2).any(|w| w[1].ts <= w[0].ts) {
-        return Err(
-            "alternative paper adapter requires chronological completed 35m candles".into(),
-        );
+        return Err(format!(
+            "alternative paper adapter requires chronological completed {interval_minutes}m candles"
+        ));
     }
     let Some(last) = candles.last() else {
-        return Err(
-            "alternative paper adapter requires chronological completed 35m candles".into(),
-        );
+        return Err(format!(
+            "alternative paper adapter requires chronological completed {interval_minutes}m candles"
+        ));
     };
-    if last.ts % (PRODUCTION_STRATEGY_INTERVAL_MINUTES as i64 * 60) != 0 {
-        return Err("alternative paper adapter rejected non-35m-aligned candle".into());
+    if last.ts % step != 0 {
+        return Err(format!(
+            "alternative paper adapter rejected non-{interval_minutes}m-aligned candle"
+        ));
     }
     Ok(())
 }
@@ -93,9 +97,28 @@ impl AlternativePaperAdapter {
         slippage_bps: f64,
         commission: f64,
     ) -> Result<Self, String> {
+        Self::new_with_interval(
+            params,
+            PRODUCTION_STRATEGY_INTERVAL_MINUTES,
+            capital,
+            allocation,
+            slippage_bps,
+            commission,
+        )
+    }
+
+    pub fn new_with_interval(
+        params: AlternativeGridParams,
+        interval_minutes: usize,
+        capital: f64,
+        allocation: f64,
+        slippage_bps: f64,
+        commission: f64,
+    ) -> Result<Self, String> {
         params.validate()?;
         Ok(Self {
             params,
+            interval_minutes: crate::model::normalize_strategy_interval(interval_minutes),
             capital,
             allocation,
             slippage_bps,
@@ -109,6 +132,9 @@ impl AlternativePaperAdapter {
 
     pub fn params(&self) -> AlternativeGridParams {
         self.params.clone()
+    }
+    pub fn interval_minutes(&self) -> usize {
+        self.interval_minutes
     }
     pub fn last_completed_ts(&self) -> Option<i64> {
         self.last_completed_ts
@@ -131,10 +157,10 @@ impl AlternativePaperAdapter {
         ),
         String,
     > {
-        validate_completed_35m_candles(candles)?;
+        validate_completed_candles(candles, self.interval_minutes)?;
         let replay = run_alternative_grid_event_stream_range_incremental(
             symbol,
-            PRODUCTION_STRATEGY_INTERVAL_MINUTES,
+            self.interval_minutes,
             candles,
             scale_alternative_grid_tp(&self.params),
             self.capital,
@@ -183,14 +209,14 @@ impl AlternativePaperAdapter {
         symbol: &str,
         candles: &[Bar],
     ) -> Result<(AlternativePaperAction, Vec<Trade>), String> {
-        validate_completed_35m_candles(candles)?;
+        validate_completed_candles(candles, self.interval_minutes)?;
         if candles.len() <= self.processed_candles {
             return Ok((AlternativePaperAction::Wait, Vec::new()));
         }
         let scored_end = candles.len();
         let result = run_alternative_grid_event_stream_range_incremental(
             symbol,
-            PRODUCTION_STRATEGY_INTERVAL_MINUTES,
+            self.interval_minutes,
             candles,
             scale_alternative_grid_tp(&self.params),
             self.capital,
@@ -223,7 +249,7 @@ impl AlternativePaperAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::alternative_grid::run_alternative_grid_backtest;
+    use crate::alternative_grid::{GridConstruction, run_alternative_grid_backtest};
 
     fn bars() -> Vec<Bar> {
         (0..80)

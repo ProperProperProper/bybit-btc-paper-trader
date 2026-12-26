@@ -386,22 +386,28 @@ fn open_param_db(root: &Path) -> Result<rusqlite::Connection> {
         // workers wrote 5/7-minute rows into these tables; remove them whenever
         // the database is opened so stale evidence cannot influence selection or
         // dashboard reads.
-        conn.execute("DELETE FROM interval_evidence WHERE interval != 30", [])?;
         conn.execute(
-            "DELETE FROM best_interval_evidence WHERE interval != 30",
+            "DELETE FROM interval_evidence WHERE interval NOT IN (5, 15, 30)",
             [],
         )?;
         conn.execute(
-            "DELETE FROM profitable_strategy_params WHERE interval != 30",
-            [],
-        )?;
-        conn.execute("DELETE FROM winning_strategies WHERE interval != 30", [])?;
-        conn.execute(
-            "DELETE FROM equation_winning_strategies WHERE interval != 30",
+            "DELETE FROM best_interval_evidence WHERE interval NOT IN (5, 15, 30)",
             [],
         )?;
         conn.execute(
-            "DELETE FROM optimizer_direction_runs WHERE interval != 30",
+            "DELETE FROM profitable_strategy_params WHERE interval NOT IN (5, 15, 30)",
+            [],
+        )?;
+        conn.execute(
+            "DELETE FROM winning_strategies WHERE interval NOT IN (5, 15, 30)",
+            [],
+        )?;
+        conn.execute(
+            "DELETE FROM equation_winning_strategies WHERE interval NOT IN (5, 15, 30)",
+            [],
+        )?;
+        conn.execute(
+            "DELETE FROM optimizer_direction_runs WHERE interval NOT IN (5, 15, 30)",
             [],
         )?;
         migrate_strategy_catalogue(&mut conn)?;
@@ -1134,7 +1140,7 @@ pub fn load_latest_unified_promoted_with_created_at(
         else {
             continue;
         };
-        if interval == 30
+        if STRATEGY_INTERVALS.contains(&interval)
             && params.direction == crate::model::TradeDirection::Combined
             && long.params == params
             && [&long, &combined]
@@ -1208,7 +1214,7 @@ pub fn load_promoted_stats(root: &Path, _symbol: &str) -> Option<BacktestStatsRe
         // Normalizing a historical 7m/other-interval row to 35m makes the
         // dashboard display stale results as if they belonged to the active
         // paper strategy. The raw persisted interval must match exactly.
-        if result.interval != STRATEGY_INTERVALS[0] {
+        if !STRATEGY_INTERVALS.contains(&result.interval) {
             continue;
         }
         latest_batch.get_or_insert(created_at);
@@ -1246,7 +1252,7 @@ pub fn load_promoted_stats(root: &Path, _symbol: &str) -> Option<BacktestStatsRe
 /// Persist the latest completed result for every tested interval. The global winner is
 /// stored separately by `save_backtest_stats`; this table preserves the complete sweep.
 pub fn save_interval_evidence(root: &Path, symbol: &str, res: &BacktestResult) -> Result<()> {
-    if res.interval != 30 {
+    if !STRATEGY_INTERVALS.contains(&res.interval) {
         anyhow::bail!(
             "refusing non-production interval evidence: {} minutes",
             res.interval
@@ -1568,7 +1574,7 @@ pub fn load_symbol_strategy(root: &Path, symbol: &str) -> Result<SymbolPaperConf
         let original = config.clone();
         config.symbol = tr_data::BYBIT_SYMBOL.to_string();
         config.mode = "PAPER".to_string();
-        config.interval = STRATEGY_INTERVALS[0];
+        config.interval = normalize_strategy_interval(config.interval);
         if config.params.direction != crate::model::TradeDirection::Combined {
             config.params.direction = crate::model::TradeDirection::Combined;
         }
@@ -1590,7 +1596,7 @@ pub fn load_symbol_strategy(root: &Path, symbol: &str) -> Result<SymbolPaperConf
         };
         Ok(SymbolPaperConfig {
             symbol: tr_data::BYBIT_SYMBOL.to_string(),
-            interval: STRATEGY_INTERVALS[0],
+            interval: tr_data::PRODUCTION_STRATEGY_INTERVAL_MINUTES,
             mode: "PAPER".to_string(),
             params: combined_params,
             alternative_params: None,
@@ -1616,7 +1622,7 @@ pub fn save_symbol_strategy(root: &Path, config: &SymbolPaperConfig) -> Result<(
     }
     canonical.symbol = tr_data::BYBIT_SYMBOL.to_string();
     canonical.mode = "PAPER".to_string();
-    canonical.interval = STRATEGY_INTERVALS[0];
+    canonical.interval = normalize_strategy_interval(canonical.interval);
     let path = strategy_path(root, tr_data::BYBIT_SYMBOL);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;

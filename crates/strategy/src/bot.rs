@@ -29,7 +29,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Duration;
-use tr_core::{Bar, Timeframe};
+use tr_core::Bar;
 
 const RESEARCH_REFRESH_SECS: i64 = 86_400;
 // Synchronous staged replay is bounded by the per-stage candidate budget, but
@@ -47,13 +47,14 @@ const BYBIT_KLINE_MAX_PAGE: usize = 1_000;
 const RESEARCH_CACHE_FILENAME: &str = "bars.sqlite3";
 const PAPER_CACHE_FILENAME: &str = "paper_bars.sqlite3";
 
-fn bounded_5m_delta_range(last_ts: i64, now_ts: i64) -> Option<(i64, i64, usize)> {
-    let end = now_ts.div_euclid(1800) * 1800 - 1800;
-    let start = last_ts + 1800;
+fn bounded_tf_delta_range(last_ts: i64, now_ts: i64, step: i64) -> Option<(i64, i64, usize)> {
+    let step = step.max(60);
+    let end = now_ts.div_euclid(step) * step - step;
+    let start = last_ts + step;
     if start > end {
         return None;
     }
-    let count = ((end - start) / 1800 + 1) as usize;
+    let count = ((end - start) / step + 1) as usize;
     (count <= BYBIT_KLINE_MAX_PAGE).then_some((start, end, count))
 }
 
@@ -740,11 +741,11 @@ impl PaperTradingBot {
             || tr_data::has_near_complete_single_gap_source(bars)
     }
 
-    fn validated_contiguous_suffix(bars: &[Bar]) -> &[Bar] {
+    fn validated_contiguous_suffix(bars: &[Bar], step_secs: i64) -> &[Bar] {
         bars.windows(2)
             .enumerate()
             .rev()
-            .find(|(_, pair)| pair[1].ts - pair[0].ts != 300)
+            .find(|(_, pair)| pair[1].ts - pair[0].ts != step_secs)
             .map_or(bars, |(index, _)| &bars[index + 1..])
     }
 
@@ -887,7 +888,7 @@ impl PaperTradingBot {
             bybit: tr_data::BybitClient::new(),
             config_root,
             active_symbol: tr_data::BYBIT_SYMBOL.to_string(),
-            active_interval: STRATEGY_INTERVALS[0],
+            active_interval: tr_data::PRODUCTION_STRATEGY_INTERVAL_MINUTES,
             active_params: StrategyParams::default(),
             active_alternative_params: None,
             campaign_replay_origin_ts: None,
@@ -1134,41 +1135,31 @@ impl PaperTradingBot {
         cache_filename: &str,
     ) -> Vec<Bar> {
         if sym.eq_ignore_ascii_case(tr_data::BYBIT_SYMBOL) {
+            let active_tf = strategy_timeframe(self.active_interval);
+            let step = active_tf.seconds();
+            let max_age = (step * 2).max(600);
             let cache_path = runtime_dir(&self.config_root).join(cache_filename);
             if !bypass_cooldown {
-                // A full in-memory window is not sufficient evidence that it is
-                // usable: after a restart or websocket stall it can contain an
-                // entirely stale tail.  Validate freshness before taking this
-                // fast path, otherwise REST recovery below is bypassed forever.
                 if let Some(history) = self
                     .candle_history
                     .get(sym)
-                    .filter(|bars| bars.len() >= limit && Self::valid_5m_window(bars, limit, 3600))
+                    .filter(|bars| bars.len() >= limit && Self::valid_tf_window(bars, step, limit, max_age))
                 {
                     return history[history.len() - limit..].to_vec();
                 }
-                // The dedicated Bybit WebSocket persists each kline before the paper
-                // loop wakes. Prefer that current cache so interval construction is
-                // driven by the low-latency stream; use REST only for startup,
-                // backfill, or recovery when the stream is stale.
                 if let Ok(cache) = tr_data::BarCache::open(&cache_path)
-                    && let Ok(cached) = cache.load(sym, Timeframe::M30, limit)
-                    && Self::valid_5m_window(&cached, limit, 3600)
+                    && let Ok(cached) = cache.load(sym, active_tf, limit)
+                    && Self::valid_tf_window(&cached, step, limit, max_age)
                 {
                     return cached;
                 }
-                // Paper execution does not require the extra forming-bucket
-                // completion margin used by research. If that margin is
-                // temporarily unavailable, an exact validated research cache
-                // is still a valid execution fallback while delta recovery
-                // retries in the background.
-                let execution_limit = limit.min(tr_data::REQUIRED_FIVE_MINUTE_BARS);
+                let execution_limit = limit.min(tr_data::required_bars_for_tf(active_tf));
                 if let Ok(cache) = tr_data::BarCache::open(&cache_path)
-                    && let Ok(cached) = cache.load(sym, Timeframe::M30, execution_limit)
+                    && let Ok(cached) = cache.load(sym, active_tf, execution_limit)
                     && let Some(fallback) =
-                        Self::validated_execution_fallback(&cached, execution_limit, 360)
+                        Self::validated_execution_fallback_for_tf(&cached, step, execution_limit, max_age)
                 {
-                    tracing::warn!(symbol = %sym, requested = limit, available = execution_limit, "using validated exact candle cache while delta recovery is unavailable");
+                    tracing::warn!(symbol = %sym, tf = active_tf.label(), requested = limit, available = execution_limit, "using validated exact candle cache while delta recovery is unavailable");
                     return fallback;
                 }
             }
@@ -1180,24 +1171,23 @@ impl PaperTradingBot {
             {
                 return tr_data::BarCache::open(&cache_path)
                     .ok()
-                    .and_then(|c| c.load(sym, Timeframe::M30, limit).ok())
-                    .filter(|bars| Self::valid_5m_window(bars, limit, 3600))
+                    .and_then(|c| c.load(sym, active_tf, limit).ok())
+                    .filter(|bars| Self::valid_tf_window(bars, step, limit, max_age))
                     .unwrap_or_default();
             }
             self.last_candle_recovery_ts = Some(now);
-            // Repair a current/stale tail incrementally. Never turn a weeks-old
-            // cache into a many-thousand-page REST request under the paper tick
-            // timeout; the ingestion scheduler owns larger historical repairs.
             if let Ok(cache) = tr_data::BarCache::open(&cache_path)
-                && let Ok(cached) = cache.load(sym, Timeframe::M30, 100_000)
+                && let Ok(cached) = cache.load(sym, active_tf, 100_000)
                 && let Some(last_ts) = cached.last().map(|bar| bar.ts)
             {
-                if let Some((start_ts, end_ts, delta_count)) = bounded_5m_delta_range(last_ts, now)
+                if let Some((start_ts, end_ts, delta_count)) =
+                    bounded_tf_delta_range(last_ts, now, step)
                 {
                     let delta = tokio::time::timeout(
                         Duration::from_secs(12),
-                        self.bybit.fetch_5m_candles(
+                        self.bybit.fetch_candles_for_tf(
                             sym,
+                            active_tf,
                             start_ts * 1_000,
                             end_ts * 1_000,
                             delta_count,
@@ -1217,18 +1207,19 @@ impl PaperTradingBot {
                             .into_iter()
                             .rev()
                             .collect::<Vec<_>>();
-                        if Self::valid_5m_window(&bars, limit, 3600) {
+                        if Self::valid_tf_window(&bars, step, limit, max_age) {
                             if let Ok(mut cache) = tr_data::BarCache::open(&cache_path) {
-                                let _ = cache.store_bybit_btc_5m(&bars);
+                                let _ = cache.store_bybit_btc_for_tf(active_tf, &bars);
                             }
                             return bars;
                         }
                     }
-                } else if now.saturating_sub(last_ts) > 1_000 * 1800 {
+                } else if now.saturating_sub(last_ts) > 1_000 * step {
                     tracing::warn!(
                         symbol = %sym,
+                        tf = active_tf.label(),
                         last_ts,
-                        "Bybit cache is more than 1,000 minutes stale; deferring to bounded chunk repair"
+                        "Bybit cache is more than 1,000 bars stale; deferring to bounded chunk repair"
                     );
                     return Vec::new();
                 }
@@ -1236,32 +1227,28 @@ impl PaperTradingBot {
             if limit > BYBIT_KLINE_MAX_PAGE {
                 tracing::warn!(
                     symbol = %sym,
+                    tf = active_tf.label(),
                     limit,
-                    "refusing monolithic Bybit 5m recovery; bounded ingestion repair required"
+                    "refusing monolithic Bybit recovery; bounded ingestion repair required"
                 );
                 return Vec::new();
             }
-            // Recovery is bounded and active: a transient websocket/REST
-            // failure should repair the cache quickly instead of merely
-            // pausing the strategy. Three short retries avoid both stale
-            // decisions and an unbounded request storm.
             for attempt in 0..3 {
                 let rest_result = tokio::time::timeout(
                     Duration::from_secs(15),
-                    self.bybit
-                        .fetch_recent_5m_candles_hard_timeout(limit, Duration::from_secs(12)),
+                    self.bybit.fetch_recent_candles_for_tf_hard_timeout(
+                        active_tf,
+                        limit,
+                        Duration::from_secs(12),
+                    ),
                 )
                 .await
                 .map_err(|_| anyhow::anyhow!("Bybit candle REST request timed out after 15s"))
                 .and_then(|result| result);
                 if let Ok(rest_bars) = rest_result {
-                    // Merge the network window with the existing cache before
-                    // deciding whether recovery succeeded. This repairs holes
-                    // covered by the over-fetched REST range instead of merely
-                    // replacing the cache with another short tail.
                     let mut merged = tr_data::BarCache::open(&cache_path)
                         .ok()
-                        .and_then(|cache| cache.load(sym, Timeframe::M30, 10_000).ok())
+                        .and_then(|cache| cache.load(sym, active_tf, 10_000).ok())
                         .unwrap_or_default();
                     merged.extend(rest_bars);
                     merged.sort_by_key(|bar| bar.ts);
@@ -1274,18 +1261,13 @@ impl PaperTradingBot {
                         .into_iter()
                         .rev()
                         .collect::<Vec<_>>();
-                    if Self::valid_5m_window(&bars, limit, 3600) {
-                        // REST recovery is part of the canonical market-data path too:
-                        // persist the repaired 5m window before it can be used for
-                        // aggregation, backtesting, or the next restart. Previously a
-                        // successful REST repair was returned only in memory, leaving
-                        // the authoritative cache stale indefinitely.
+                    if Self::valid_tf_window(&bars, step, limit, max_age) {
                         if let Ok(mut cache) = tr_data::BarCache::open(&cache_path)
-                            && let Err(error) = cache.store_bybit_btc_5m(&bars)
+                            && let Err(error) = cache.store_bybit_btc_for_tf(active_tf, &bars)
                         {
-                            tracing::warn!(%error, symbol = %sym, "failed to persist REST-recovered BTCUSDT candles");
+                            tracing::warn!(%error, symbol = %sym, tf = active_tf.label(), "failed to persist REST-recovered BTCUSDT candles");
                         }
-                        tracing::info!(symbol = %sym, attempt = attempt + 1, bars = bars.len(), "recovered fresh 5m candles via REST");
+                        tracing::info!(symbol = %sym, tf = active_tf.label(), attempt = attempt + 1, bars = bars.len(), "recovered fresh candles via REST");
                         return bars;
                     }
                 }
@@ -1293,37 +1275,31 @@ impl PaperTradingBot {
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
             }
-            // Never substitute another venue into the BTC paper path. A mixed
-            // Binance/Bybit window would make fills, indicators, and restart
-            // recovery non-reproducible. Pause until authoritative Bybit data
-            // is healthy again.
-            tracing::warn!(symbol = %sym, "Bybit candle recovery exhausted; no cross-venue fallback is permitted");
+            tracing::warn!(symbol = %sym, tf = active_tf.label(), "Bybit candle recovery exhausted; no cross-venue fallback is permitted");
             return Vec::new();
         }
         Vec::new()
     }
 
-    fn valid_5m_window(bars: &[Bar], required: usize, max_age: i64) -> bool {
+    fn valid_tf_window(bars: &[Bar], step: i64, required: usize, max_age: i64) -> bool {
         if bars.len() < required {
             return false;
         }
+        let step = step.max(60);
         let now = chrono::Utc::now().timestamp();
         let Some(last) = bars.last() else {
             return false;
         };
-        // The current minute is still forming. Only a strictly prior minute
-        // may enter paper execution, so a live delta failure cannot turn a
-        // partial candle into a causal signal.
-        let latest_completed_ts = now.div_euclid(300) * 300 - 300;
+        let latest_completed_ts = now.div_euclid(step) * step - step;
         if last.ts > latest_completed_ts
             || now.saturating_sub(last.ts) > max_age
-            || last.ts % 300 != 0
+            || last.ts % step != 0
         {
             return false;
         }
         if !bars.iter().all(|bar| {
             bar.ts > 0
-                && bar.ts % 300 == 0
+                && bar.ts % step == 0
                 && bar.open.is_finite()
                 && bar.high.is_finite()
                 && bar.low.is_finite()
@@ -1342,15 +1318,16 @@ impl PaperTradingBot {
             return false;
         }
         bars.windows(2)
-            .all(|pair| pair[0].ts > 0 && pair[1].ts - pair[0].ts == 1800)
+            .all(|pair| pair[0].ts > 0 && pair[1].ts - pair[0].ts == step)
     }
 
-    fn validated_execution_fallback(
+    fn validated_execution_fallback_for_tf(
         bars: &[Bar],
+        step: i64,
         required: usize,
         max_age: i64,
     ) -> Option<Vec<Bar>> {
-        Self::valid_5m_window(bars, required, max_age)
+        Self::valid_tf_window(bars, step, required, max_age)
             .then(|| bars[bars.len() - required..].to_vec())
     }
 
@@ -2466,6 +2443,7 @@ impl PaperTradingBot {
             }
             let cache_opt =
                 tr_data::BarCache::open(runtime_dir(&self.config_root).join("bars.sqlite3")).ok();
+            let active_tf = strategy_timeframe(self.active_interval);
             type IngestionTarget = (usize, String, Option<i64>, Option<i64>, usize);
             let mut target: Option<IngestionTarget> = None;
             for _ in 0..universe.len() {
@@ -2474,16 +2452,16 @@ impl PaperTradingBot {
                 let sym = universe[idx].clone();
                 let latest_ts = cache_opt
                     .as_ref()
-                    .and_then(|c| c.latest_bar_ts(&sym, Timeframe::M30));
+                    .and_then(|c| c.latest_bar_ts(&sym, active_tf));
                 let earliest_ts = cache_opt
                     .as_ref()
-                    .and_then(|c| c.earliest_bar_ts(&sym, Timeframe::M30));
+                    .and_then(|c| c.earliest_bar_ts(&sym, active_tf));
                 let count = cache_opt
                     .as_ref()
-                    .map_or(0, |c| c.bar_count(&sym, Timeframe::M30));
+                    .map_or(0, |c| c.bar_count(&sym, active_tf));
                 let cached_bars = cache_opt
                     .as_ref()
-                    .and_then(|cache| cache.load(&sym, Timeframe::M30, 100_000).ok())
+                    .and_then(|cache| cache.load(&sym, active_tf, 100_000).ok())
                     .unwrap_or_default();
                 let source_complete = Self::complete_research_source_at(&cached_bars, now_ts);
                 let needs_backfill = !source_complete
@@ -2502,7 +2480,7 @@ impl PaperTradingBot {
                 // degraded value after a later exact research run completed.
                 if let Some(cache) = cache_opt.as_ref() {
                     let current = cache
-                        .load(tr_data::BYBIT_SYMBOL, Timeframe::M30, 100_000)
+                        .load(tr_data::BYBIT_SYMBOL, active_tf, 100_000)
                         .unwrap_or_default();
                     self.research_data_quality =
                         if Self::complete_research_source_at(&current, now_ts) {
@@ -2526,7 +2504,7 @@ impl PaperTradingBot {
 
             let cached_before =
                 tr_data::BarCache::open(runtime_dir(&self.config_root).join("bars.sqlite3"))
-                    .and_then(|cache| cache.load(&sym, Timeframe::M30, 100_000))
+                    .and_then(|cache| cache.load(&sym, active_tf, 100_000))
                     .unwrap_or_default();
             let source_complete_before = Self::complete_research_source_at(&cached_before, now_ts);
             if source_complete_before {
@@ -2584,10 +2562,10 @@ impl PaperTradingBot {
                 let cache_path = runtime_dir(&self.config_root).join("bars.sqlite3");
                 let repaired_count = tr_data::BarCache::open(&cache_path)
                     .ok()
-                    .map(|cache| cache.bar_count(&sym, Timeframe::M30))
+                    .map(|cache| cache.bar_count(&sym, active_tf))
                     .unwrap_or(count);
                 let repaired_bars = tr_data::BarCache::open(&cache_path)
-                    .and_then(|cache| cache.load(&sym, Timeframe::M30, 100_000))
+                    .and_then(|cache| cache.load(&sym, active_tf, 100_000))
                     .unwrap_or_default();
                 if Self::complete_research_source_at(&repaired_bars, now_ts) {
                     self.candle_ingestion_progress = format!(
@@ -2612,7 +2590,7 @@ impl PaperTradingBot {
                 // chunk.  The next scheduler pass resumes from the persisted cache;
                 // no whole-recovery deadline surrounds this operation.
                 let cached = tr_data::BarCache::open(&cache_path)
-                    .and_then(|cache| cache.load(&sym, Timeframe::M30, 100_000))
+                    .and_then(|cache| cache.load(&sym, active_tf, 100_000))
                     .unwrap_or_default();
                 let range = Self::next_candle_repair_range(&cached);
                 let Some((start_ts, end_ts)) = range else {
@@ -2640,7 +2618,7 @@ impl PaperTradingBot {
                     self.persist_all_intervals(&sym, &accumulated, None);
                 }
                 let remaining = tr_data::BarCache::open(&cache_path)
-                    .and_then(|cache| cache.load(&sym, Timeframe::M30, 100_000))
+                    .and_then(|cache| cache.load(&sym, active_tf, 100_000))
                     .unwrap_or_default();
                 if !Self::complete_research_source_at(&remaining, now_ts) {
                     if Self::near_complete_research_source(&remaining) {
@@ -2696,7 +2674,7 @@ impl PaperTradingBot {
                 if !self.candle_history.contains_key(&sym)
                     && let Ok(cache) =
                         tr_data::BarCache::open(runtime_dir(&self.config_root).join("bars.sqlite3"))
-                    && let Ok(db_bars) = cache.load(&sym, Timeframe::M30, 10_000)
+                    && let Ok(db_bars) = cache.load(&sym, active_tf, 10_000)
                     && !db_bars.is_empty()
                 {
                     self.merge_candles(&sym, db_bars);
@@ -3105,7 +3083,8 @@ impl PaperTradingBot {
         let path = runtime_dir(&self.config_root).join(RESEARCH_CACHE_FILENAME);
         let mut cache = tr_data::BarCache::open(path)?;
         cache.store_bybit_btc_5m(&bars)?;
-        let persisted = cache.load(tr_data::BYBIT_SYMBOL, Timeframe::M30, 100_000)?;
+        let active_tf = strategy_timeframe(self.active_interval);
+        let persisted = cache.load(tr_data::BYBIT_SYMBOL, active_tf, 100_000)?;
         let derived = persisted.clone();
         cache.freeze_24h_snapshot(&derived, now)?;
         self.candle_history
@@ -3453,7 +3432,10 @@ impl PaperTradingBot {
             } else if let Ok(s) = load_symbol_strategy(&self.config_root, &sym) {
                 (normalize_strategy_interval(s.interval), s.params)
             } else {
-                (STRATEGY_INTERVALS[0], StrategyParams::default())
+                (
+                    tr_data::PRODUCTION_STRATEGY_INTERVAL_MINUTES,
+                    StrategyParams::default(),
+                )
             };
             let configured_mode = load_symbol_strategy(&self.config_root, &sym)
                 .map(|config| config.mode)
@@ -3510,12 +3492,14 @@ impl PaperTradingBot {
             // window; load that authoritative cache before deciding whether
             // paper execution must stop.  This keeps a transient Bybit REST
             // outage from being rendered as a recovery failure.
+            let active_tf = strategy_timeframe(self.active_interval);
+            let step_secs = (normalize_strategy_interval(self.active_interval) as i64) * 60;
             if bars_5m.is_empty()
                 && sym == active_norm
                 && let Ok(cache) = tr_data::BarCache::open(
                     runtime_dir(&self.config_root).join(PAPER_CACHE_FILENAME),
                 )
-                && let Ok(cached) = cache.load(&sym, Timeframe::M30, 100_000)
+                && let Ok(cached) = cache.load(&sym, active_tf, 100_000)
                 && !cached.is_empty()
             {
                 self.merge_candles(&sym, cached);
@@ -3542,7 +3526,7 @@ impl PaperTradingBot {
                         .to_ascii_lowercase()
                         .contains("repair");
                 let cache_is_usable = self.candle_history.get(&sym).is_some_and(|history| {
-                    let suffix = Self::validated_contiguous_suffix(history);
+                    let suffix = Self::validated_contiguous_suffix(history, step_secs);
                     suffix.len() >= tr_data::REQUIRED_FIVE_MINUTE_BARS
                         || Self::near_complete_research_source(suffix)
                 });
@@ -3580,19 +3564,16 @@ impl PaperTradingBot {
                     || origin.is_some_and(|ts| history.first().is_none_or(|bar| bar.ts > ts))
             }) && let Ok(cache) =
                 tr_data::BarCache::open(runtime_dir(&self.config_root).join(PAPER_CACHE_FILENAME))
-                && let Ok(persisted) = cache.load(&sym, Timeframe::M30, history_limit)
+                && let Ok(persisted) = cache.load(&sym, active_tf, history_limit)
                 && !persisted.is_empty()
             {
                 self.merge_candles(&sym, persisted);
             }
             let accumulated = self.merge_candles(&sym, bars_5m);
-            // Never combine a fresh quote with stale candles after both the
-            // websocket cache and REST recovery have failed. A retained tail
-            // is useful for warmup, but it is not valid for a new decision.
             let now = chrono::Utc::now().timestamp();
             if accumulated
                 .last()
-                .is_none_or(|bar| now.saturating_sub(bar.ts) > 3600)
+                .is_none_or(|bar| now.saturating_sub(bar.ts) > (step_secs * 2).max(600))
             {
                 self.record_execution_block(
                     &sym,
@@ -3626,10 +3607,10 @@ impl PaperTradingBot {
                 .collect();
             let has_gap = quality_tail
                 .windows(2)
-                .any(|pair| pair[1].ts - pair[0].ts != 60);
+                .any(|pair| pair[1].ts - pair[0].ts != step_secs);
             let mut repaired_storage: Vec<Bar> = Vec::new();
             if has_gap {
-                tracing::warn!(symbol = %sym, "candle gap detected; forcing REST repair before signal evaluation");
+                tracing::warn!(symbol = %sym, tf = active_tf.label(), "candle gap detected; forcing REST repair before signal evaluation");
                 let repaired = self
                     .fetch_5m_bybit_from_cache(&sym, 2_000, true, PAPER_CACHE_FILENAME)
                     .await;
@@ -3640,9 +3621,9 @@ impl PaperTradingBot {
                     .collect();
                 if repaired_tail
                     .windows(2)
-                    .any(|pair| pair[1].ts - pair[0].ts != 1800)
+                    .any(|pair| pair[1].ts - pair[0].ts != step_secs)
                 {
-                    let suffix = Self::validated_contiguous_suffix(&repaired);
+                    let suffix = Self::validated_contiguous_suffix(&repaired, step_secs);
                     if suffix.len() < 300 {
                         self.status_message =
                             "PAPER PAUSED: candle series has an unrepaired gap".to_string();
@@ -3669,7 +3650,7 @@ impl PaperTradingBot {
             // Use only completed strategy candles. This is the same causal input
             // supplied to the backtester; the still-forming bucket can never create
             // a paper-only signal or repaint an entry/exit.
-            let signal_bars = if bars.last().is_some_and(|b| b.ts + 1800 > now) {
+            let signal_bars = if bars.last().is_some_and(|b| b.ts + step_secs > now) {
                 &bars[..bars.len() - 1]
             } else {
                 &bars[..]
@@ -3680,7 +3661,7 @@ impl PaperTradingBot {
                     let rolling_start = last
                         .ts
                         .saturating_sub(tr_data::TESTING_WINDOW_SECONDS)
-                        .saturating_sub(tr_data::WARMUP_FIVE_MINUTE_BARS as i64 * 1800);
+                        .saturating_sub(tr_data::WARMUP_FIVE_MINUTE_BARS as i64 * step_secs);
                     signal_bars
                         .iter()
                         .filter(|bar| bar.ts >= rolling_start)
@@ -3876,6 +3857,71 @@ impl PaperTradingBot {
                     "DOWNTREND_GATE",
                     "BLOCKED_LONG_IN_DOWNTREND",
                 );
+            }
+
+            // Hard NO-WEAK-CANDLE gate across ALL signal sources (both LONG and SHORT).
+            let is_weak_candle = self.jepa_regime.as_ref().map_or_else(
+                || crate::signals::latest_candle_is_weak(trend_bars),
+                |r| r.weak_candle,
+            );
+            let jepa_weak_candle = self.jepa_regime.as_ref().is_some_and(|r| r.weak_candle);
+            if is_weak_candle {
+                if let Some(sig) = alternative_signal.as_mut()
+                    && (sig.long_signal || sig.short_signal)
+                {
+                    let dir_label = if sig.long_signal && sig.short_signal {
+                        "COMBINED"
+                    } else if sig.short_signal {
+                        "SHORT"
+                    } else {
+                        "LONG"
+                    };
+                    sig.buy_signal = false;
+                    sig.long_signal = false;
+                    sig.short_signal = false;
+                    tracing::warn!(
+                        symbol = %sym,
+                        strategy = %sig.entry_strategy,
+                        is_weak_candle,
+                        jepa_weak_candle,
+                        "BLOCKED_WEAK_CANDLE: suppressed entry signal on weak candle"
+                    );
+                    self.record_execution_block(
+                        &sym,
+                        dir_label,
+                        "ENTRY",
+                        "WEAK_CANDLE_GATE",
+                        "BLOCKED_WEAK_CANDLE",
+                    );
+                }
+                if let Some(sig) = latest_long_signal.as_mut()
+                    && (sig.long_signal || sig.short_signal)
+                {
+                    let dir_label = if sig.long_signal && sig.short_signal {
+                        "COMBINED"
+                    } else if sig.short_signal {
+                        "SHORT"
+                    } else {
+                        "LONG"
+                    };
+                    sig.buy_signal = false;
+                    sig.long_signal = false;
+                    sig.short_signal = false;
+                    tracing::warn!(
+                        symbol = %sym,
+                        strategy = %sig.entry_strategy,
+                        is_weak_candle,
+                        jepa_weak_candle,
+                        "BLOCKED_WEAK_CANDLE: suppressed legacy entry signal on weak candle"
+                    );
+                    self.record_execution_block(
+                        &sym,
+                        dir_label,
+                        "ENTRY",
+                        "WEAK_CANDLE_GATE",
+                        "BLOCKED_WEAK_CANDLE",
+                    );
+                }
             }
 
             let direction_mode =
@@ -4387,6 +4433,28 @@ impl PaperTradingBot {
                         continue;
                     }
                 }
+                let pending_weak_candle = self.jepa_regime.as_ref().map_or_else(
+                    || crate::signals::latest_candle_is_weak(&rolling_signal_bars),
+                    |r| r.weak_candle,
+                );
+                if pending_weak_candle {
+                    let dir_label = if is_short_mode { "SHORT" } else { "LONG" };
+                    tracing::warn!(
+                        symbol = %sym,
+                        direction = dir_label,
+                        "BLOCKED_WEAK_CANDLE: cancelled pending entry on weak candle"
+                    );
+                    self.record_execution_block(
+                        &sym,
+                        dir_label,
+                        "ENTRY",
+                        "WEAK_CANDLE_GATE",
+                        "BLOCKED_WEAK_CANDLE",
+                    );
+                    self.pending_entries.remove(&sym);
+                    let _ = self.persist_state();
+                    continue;
+                }
                 let bar_time = entry_signal.map(|s| s.bar_time).unwrap_or(0);
                 let already_traded_bar = !can_act_on_completed_bar(
                     self.last_traded_bar_time.get(&sym).copied(),
@@ -4802,7 +4870,11 @@ impl PaperTradingBot {
                             candidate.run_id,
                             candidate.score
                         );
+                        let prev_interval = self.active_interval;
                         self.active_interval = normalize_strategy_interval(candidate.interval);
+                        if self.active_interval != prev_interval {
+                            self.candle_history.remove(&self.active_symbol);
+                        }
                         self.active_params = candidate.params.clone();
                         self.active_alternative_params =
                             Self::normalize_alt_allocation(candidate.alternative_params.clone());
@@ -4998,7 +5070,8 @@ fn parse_combined_backtester_payload(
 ) -> Option<BacktesterWinner> {
     // Hard rule: never promote a backtester result unless a combined long+short
     // strategy is present with BOTH long_params AND short_params.
-    let combined = payload.get("combined_long_short").filter(|v| !v.is_null())?;
+    let report = payload.get("report").unwrap_or(payload);
+    let combined = report.get("combined_long_short").filter(|v| !v.is_null())?;
     let result = combined.get("result")?;
     let total_return_pct = result
         .get("total_return_pct")
@@ -5018,9 +5091,11 @@ fn parse_combined_backtester_payload(
 
     let interval = result
         .get("interval")
+        .or_else(|| report.pointer("/window/interval_minutes"))
+        .or_else(|| payload.get("interval_minutes"))
         .and_then(|v| v.as_u64())
         .map(|v| normalize_strategy_interval(v as usize))
-        .unwrap_or(STRATEGY_INTERVALS[0]);
+        .unwrap_or(tr_data::PRODUCTION_STRATEGY_INTERVAL_MINUTES);
     let mut params: StrategyParams = result
         .get("params")
         .and_then(|v| serde_json::from_value(v.clone()).ok())

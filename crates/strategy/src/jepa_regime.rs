@@ -11,6 +11,18 @@ pub struct JepaRegimeSnapshot {
     pub regime: String,
     pub anomaly_alert: bool,
     pub prediction_error: f64,
+    #[serde(default)]
+    pub weak_candle: bool,
+    #[serde(default)]
+    pub candle_conviction_score: f64,
+    #[serde(default)]
+    pub adaptive_conviction_floor: f64,
+    #[serde(default)]
+    pub candle_body_ratio: f64,
+    #[serde(default)]
+    pub candle_range_atr: f64,
+    #[serde(default)]
+    pub candle_rel_volume: f64,
 }
 
 impl Default for JepaRegimeSnapshot {
@@ -19,6 +31,12 @@ impl Default for JepaRegimeSnapshot {
             regime: "Unknown".to_string(),
             anomaly_alert: false,
             prediction_error: 0.0,
+            weak_candle: false,
+            candle_conviction_score: 0.0,
+            adaptive_conviction_floor: 0.0,
+            candle_body_ratio: 0.0,
+            candle_range_atr: 0.0,
+            candle_rel_volume: 0.0,
         }
     }
 }
@@ -151,10 +169,28 @@ pub fn evaluate_jepa_regime(bars: &[Bar]) -> Option<JepaRegimeSnapshot> {
         "Mean-Reverting"
     };
 
+    let last_idx = bars.len() - 1;
+    // Regime-coupled adaptive quantile shift: demand higher conviction in chop/anomaly,
+    // allow slightly lower floor in clean directional trends.
+    let regime_tightening = if anomaly_alert || regime == "High-Vol Chop" {
+        0.12
+    } else if regime == "Trending Up" || regime == "Trending Down" {
+        -0.05
+    } else {
+        0.0
+    };
+    let conviction = crate::signals::assess_candle_conviction(bars, last_idx, regime_tightening);
+
     Some(JepaRegimeSnapshot {
         regime: regime.to_string(),
         anomaly_alert,
         prediction_error: (last_err * 1000.0).round() / 1000.0,
+        weak_candle: conviction.is_weak,
+        candle_conviction_score: (conviction.score * 1000.0).round() / 1000.0,
+        adaptive_conviction_floor: (conviction.adaptive_floor * 1000.0).round() / 1000.0,
+        candle_body_ratio: (conviction.body_ratio * 1000.0).round() / 1000.0,
+        candle_range_atr: (conviction.range_atr * 1000.0).round() / 1000.0,
+        candle_rel_volume: (conviction.rel_volume * 1000.0).round() / 1000.0,
     })
 }
 

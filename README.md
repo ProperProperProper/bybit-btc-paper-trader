@@ -1,14 +1,15 @@
 # bybit-btc-paper-trader
 
-Live bidirectional (**Long + Short**) BTCUSDT 30m execution engine featuring `paper_bot` (`http://127.0.0.1:8787`) and `live_bot` (`http://127.0.0.1:8789`).
+Live bidirectional (**Long + Short**) multi-timeframe (`5m`, `15m`, `30m`) BTCUSDT execution engine featuring `paper_bot` (`http://127.0.0.1:8787`) and `live_bot` (`http://127.0.0.1:8789`).
 
-Part of the [Bybit BTC Strategy Lab](https://github.com/ProperProperProper/bybit-btc-strategy-lab) ecosystem ([Public Site](https://properproperproper.github.io/bybit-btc-strategy-lab/) · [Thesis PDF](https://properproperproper.github.io/bybit-btc-strategy-lab/thesis_paper.pdf)) alongside sibling repositories [`ProperProperProper/bybit-btc-backtester`](https://github.com/ProperProperProper/bybit-btc-backtester) and [`ProperProperProper/trading-mlx`](https://github.com/ProperProperProper/trading-mlx).
+Part of the [Bybit BTC Strategy Lab](https://github.com/ProperProperProper/bybit-btc-strategy-lab) ecosystem ([Public Site](https://properproperproper.github.io/bybit-btc-strategy-lab/) · [Thesis PDF](https://properproperproper.github.io/bybit-btc-strategy-lab/thesis_paper.pdf)) alongside sibling repository [`ProperProperProper/bybit-btc-backtester`](https://github.com/ProperProperProper/bybit-btc-backtester).
 
 ## Key Features
-- **Combined Long + Short Execution Only (`BACKTESTER_COMBINED_LS`)**: Hot-loads and executes combined **LONG + SHORT** (`BACKTESTER_COMBINED_LS`) strategies promoted by `bybit-btc-backtester` on completed 30m BTCUSDT candles with standard non-VIP Bybit fees (`0.055%` taker / `0.02%` maker), isolated-margin liquidation guards, and funding accounting.
+- **Combined Long + Short Execution Only (`BACKTESTER_COMBINED_LS`)**: Hot-loads and executes combined **LONG + SHORT** (`BACKTESTER_COMBINED_LS`) strategies promoted by `bybit-btc-backtester` across its active timeframe (`5m`, `15m`, or `30m`, selected via per-interval staged research and highest-WR cross-interval comparison) with standard non-VIP Bybit fees (`0.055%` taker / `0.02%` maker), adaptive weak-candle conviction filtering, isolated-margin liquidation guards, and funding accounting. Both LONG and SHORT sides are always active.
+- **No BBO Pricing**: Paper execution strictly uses `current_price` (with configured slippage where applicable) — BBO (Best Bid/Offer) is never required, fetched, or used for entries, exits, or risk checks.
 - **Hot-Loading & Signal Evaluation**: Polls `BACKTESTER_URL` (default: `http://127.0.0.1:8788/results`) and hot-loads a new combined strategy **every 10 candle opens after the signal check only when strictly improved** (and applies active parameter switches when flat). Evaluates `/signal` (`bar_time`, `direction`, `buy_signal`, `long_signal`, `short_signal`, `close_signal`, `combined_active`) with shared `alternative_grid.rs` math locally as fallback.
-- **Real-Time Intracandle Stop Monitor**: Subscribes to Bybit's public `tickers.BTCUSDT` WebSocket stream to trigger immediate stop/liquidation protection between 60s polls without order-book/bid-ask fetches.
-- **JEPA Regime & Anomaly Badges**: Displays live JEPA regime classification and latent prediction error alerts in the dashboard header (non-blocking for execution).
+- **Real-Time Intracandle Stop Monitor**: Subscribes to Bybit's public `tickers.BTCUSDT` WebSocket stream to trigger immediate stop/liquidation protection between 60s polls without order-book/BBO fetches.
+- **JEPA (`DeepTemporalTransformerJEPA` v2) Regime & Anomaly Badges**: Displays live JEPA regime classification and latent prediction error alerts in the dashboard header (non-blocking for execution).
 - **Paper Trader Dashboard (`paper_bot`, `:8787`)**: Interactive zoomable candlestick + EMA + Bollinger (20,2) + Supertrend (10,3) chart with a lockstep RSI (14) / MFI (14) oscillator panel, BUY/SELL markers, realized PnL, open position details, live win-rate & drift alerts, and cross-links to Backtester / Strategy Finder (`:8788`) and Live Trader (`:8789`).
 - **Live Trader (`live_bot`, `:8789`)**: Bridges the strategy runner to Bybit v5 Mainnet with strict safety controls:
   - **Disarmed Dry-Run by Default**: Requires explicit `--arm-live` to place real Bybit Mainnet orders.
@@ -81,6 +82,5 @@ Open `http://127.0.0.1:8787` for `paper_bot` or `http://127.0.0.1:8789` for `liv
 - **Public Site**: [bybit-btc-strategy-lab](https://properproperproper.github.io/bybit-btc-strategy-lab/)
 - **Thesis PDF**: [thesis_paper.pdf](https://properproperproper.github.io/bybit-btc-strategy-lab/thesis_paper.pdf)
 - **Backtester**: [ProperProperProper/bybit-btc-backtester](https://github.com/ProperProperProper/bybit-btc-backtester)
-- **MLX Research**: [ProperProperProper/trading-mlx](https://github.com/ProperProperProper/trading-mlx)
 
 *Disclaimer: This software is for educational and research purposes only and does not constitute financial advice.*

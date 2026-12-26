@@ -209,14 +209,17 @@ pub fn bankruptcy_price(
     position.validate()?;
     let collateral =
         position.quantity * position.entry_price / position.leverage + position.extra_margin;
-    let price = match position.side {
+    let raw_price = match position.side {
         PositionSide::Long => position.entry_price - collateral / position.quantity,
         PositionSide::Short => position.entry_price + collateral / position.quantity,
     };
-    if positive(price) {
-        Ok(price)
-    } else {
-        Err(AccountingError::InvalidResult)
+    if !raw_price.is_finite() {
+        return Err(AccountingError::InvalidResult);
+    }
+    match position.side {
+        PositionSide::Long => Ok(raw_price.max(0.0)),
+        PositionSide::Short if positive(raw_price) => Ok(raw_price),
+        PositionSide::Short => Err(AccountingError::InvalidResult),
     }
 }
 
@@ -234,7 +237,7 @@ pub fn liquidation_price(
     let extra = position.extra_margin;
     let mmr = position.risk_tier.maintenance_margin_rate;
     let ded = position.risk_tier.maintenance_margin_deduction;
-    let price = match position.side {
+    let raw_price = match position.side {
         PositionSide::Long => {
             let denom = q * (1.0 - mmr - taker_fee_rate);
             if !positive(denom) {
@@ -247,9 +250,12 @@ pub fn liquidation_price(
             (e * q + im + extra + ded) / denom
         }
     };
-    if positive(price) {
-        Ok(price)
-    } else {
-        Err(AccountingError::InvalidResult)
+    if !raw_price.is_finite() {
+        return Err(AccountingError::InvalidResult);
+    }
+    match position.side {
+        PositionSide::Long => Ok(raw_price.max(0.0)),
+        PositionSide::Short if positive(raw_price) => Ok(raw_price),
+        PositionSide::Short => Err(AccountingError::InvalidResult),
     }
 }

@@ -173,6 +173,7 @@
       <a href="http://127.0.0.1:8789/" target="_blank" rel="noopener" style="color:var(--green);text-decoration:none;font-size:12px;font-weight:600;padding:5px 10px;border:1px solid var(--border);border-radius:8px;background:var(--card-elev)">Live Trader (:8789) ↗</a>
       <span class="badge" id="regime-badge" title="JEPA Regime (informational only)">Regime: --</span>
       <span class="badge" id="anomaly-badge" title="JEPA Latent Anomaly (informational only)">Anomaly: --</span>
+      <span class="badge" id="conviction-badge" title="JEPA Adaptive Candle Conviction Gate">Candle: --</span>
       <span class="badge" id="run-badge">...</span>
       <button class="btn btn-start" id="start-btn" onclick="startBot()">Start</button>
       <button class="btn btn-stop" id="stop-btn" onclick="stopBot()">Stop</button>
@@ -296,7 +297,7 @@ function renderStrategyChart(s) {
   const metaEl = document.getElementById('chart-meta');
   const candles = Array.isArray(snap.chart_candles) ? snap.chart_candles : [];
   const sym = snap.active_symbol || 'BTCUSDT';
-  const iv = snap.active_interval || 30;
+  const iv = Number(snap.active_interval) > 0 ? Number(snap.active_interval) : 30;
   const fP = snap.chart_ema_fast_period || '--';
   const sP = snap.chart_ema_slow_period || '--';
   if (metaEl) metaEl.textContent = `${sym} · ${iv}m · EMA(${fP}/${sP}) · ${candles.length} bars`;
@@ -751,7 +752,9 @@ async function refresh() {
     const jepa = s.jepa_regime || {};
     const regimeVal = jepa.regime || s.regime || 'Unknown';
     const anomalyAlert = typeof jepa.anomaly_alert === 'boolean' ? jepa.anomaly_alert : !!s.anomaly_alert;
-    const predErr = typeof jepa.prediction_error === 'number' ? jepa.prediction_error : (typeof s.prediction_error === 'number' ? s.prediction_error : 0);
+    const predErr = typeof jepa.prediction_error === 'number' && Number.isFinite(jepa.prediction_error)
+      ? jepa.prediction_error
+      : (typeof s.prediction_error === 'number' && Number.isFinite(s.prediction_error) ? s.prediction_error : 0);
     const regimeEl = document.getElementById('regime-badge');
     if (regimeEl) {
       regimeEl.textContent = `Regime: ${regimeVal}`;
@@ -768,8 +771,28 @@ async function refresh() {
         anomalyEl.className = 'badge ok';
       }
     }
+    const convictionEl = document.getElementById('conviction-badge');
+    if (convictionEl) {
+      const convScore = typeof jepa.candle_conviction_score === 'number' && Number.isFinite(jepa.candle_conviction_score) ? jepa.candle_conviction_score : null;
+      const convFloor = typeof jepa.adaptive_conviction_floor === 'number' && Number.isFinite(jepa.adaptive_conviction_floor) ? jepa.adaptive_conviction_floor : null;
+      const weakCandle = Boolean(jepa.weak_candle);
+      const scorePart = (convScore !== null && convFloor !== null && (convScore > 0 || convFloor > 0))
+        ? ` (${convScore.toFixed(2)}/${convFloor.toFixed(2)})`
+        : '';
+      if (weakCandle) {
+        convictionEl.textContent = `WEAK CANDLE BLOCKED${scorePart}`;
+        convictionEl.className = 'badge err';
+      } else if (scorePart) {
+        convictionEl.textContent = `Candle: STRONG${scorePart}`;
+        convictionEl.className = 'badge ok';
+      } else {
+        convictionEl.textContent = 'Candle: --';
+        convictionEl.className = 'badge';
+      }
+    }
 
-    document.getElementById('status').textContent = `${s.active_symbol} (${s.active_interval}m) · ${liveStatus} · PAPER: ${dataLabel}`;
+    const activeIv = Number(s.active_interval) > 0 ? Number(s.active_interval) : '--';
+    document.getElementById('status').textContent = `${s.active_symbol || 'BTCUSDT'} (${activeIv}m) · ${liveStatus} · PAPER: ${dataLabel}`;
     const liveTrades = s.trade_history || [];
     const liveWins = liveTrades.filter(t => (t.net_pnl || 0) > 0).length;
     const liveWr = liveTrades.length > 0 ? (liveWins / liveTrades.length) * 100 : null;
@@ -786,14 +809,11 @@ async function refresh() {
     const driftText = liveWr !== null
       ? ` · Live Win Rate: ${liveWr.toFixed(1)}% (${liveTrades.length} fills)${driftAlert ? ' · DRIFT ALERT' : ''}`
       : ' · Live Win Rate: awaiting fills';
-    const mlxMilestone = liveTrades.length >= 50
-      ? ` · MLX READY (${liveTrades.length}/50 fills)`
-      : ` · MLX Milestone: ${liveTrades.length}/50 fills`;
     const healthEl = document.getElementById('paper-repair-impact');
-    healthEl.textContent = `Paper feed: ${blockingDataState ? 'BLOCKED — live paper data unavailable' : 'HEALTHY — live paper feed active'}${driftText}${mlxMilestone}`;
-    healthEl.style.color = driftAlert ? 'var(--red)' : (liveTrades.length >= 50 ? 'var(--green)' : 'var(--text)');
+    healthEl.textContent = `Paper feed: ${blockingDataState ? 'BLOCKED — live paper data unavailable' : 'HEALTHY — live paper feed active'}${driftText}`;
+    healthEl.style.color = driftAlert ? 'var(--red)' : 'var(--text)';
     document.getElementById('balance').textContent = `$${displayEquity.toFixed(2)}`;
-    document.getElementById('tick-info').textContent = `tick ${s.tick_count}`;
+    document.getElementById('tick-info').textContent = `tick ${s.tick_count ?? 0}`;
 
     const trades = s.trade_history || [];
     const totalPnl = trades.reduce((a, t) => a + (t.net_pnl || 0), 0);
@@ -805,12 +825,12 @@ async function refresh() {
     document.getElementById('trades-info').textContent = `${trades.length} closed fills`;
 
     const positions = Object.values(s.positions || {});
-    if (positions.length > 0 && positions[0].qty > 0) {
+    if (positions.length > 0 && Number(positions[0].qty) > 0) {
       const p = positions[0];
       const posDir = String((p.strategy_snapshot && p.strategy_snapshot.params && p.strategy_snapshot.params.direction) || '').toUpperCase();
       const posSide = posDir.includes('SHORT') ? 'SHORT' : 'LONG';
-      document.getElementById('pos-qty').textContent = `${posSide} ${p.qty.toFixed(4)} BTC`;
-      document.getElementById('pos-detail').textContent = `Entry $${p.entry_price.toFixed(2)} · Funding $${(p.funding_pnl||0).toFixed(2)}`;
+      document.getElementById('pos-qty').textContent = `${posSide} ${Number(p.qty || 0).toFixed(4)} BTC`;
+      document.getElementById('pos-detail').textContent = `Entry $${Number(p.entry_price || 0).toFixed(2)} · Funding $${Number(p.funding_pnl || 0).toFixed(2)}`;
     } else {
       document.getElementById('pos-qty').textContent = 'Flat';
       document.getElementById('pos-detail').textContent = 'No open position';
@@ -820,8 +840,8 @@ async function refresh() {
     const candPart = s.active_candidate_id ? ` · candidate ${s.active_candidate_id}` : '';
     if (s.active_paper_config_type === 'alternative_grid' && s.active_paper_alternative_params) {
       const p = s.active_paper_alternative_params;
-      const entries = (p.entries || []).map(x => Object.keys(x)[0] || '?').join(' + ') || '?';
-      const exits = (p.exits || []).map(x => typeof x === 'string' ? x : Object.keys(x)[0] || '?').join(' + ') || '?';
+      const entries = (Array.isArray(p.entries) ? p.entries : []).map(x => typeof x === 'string' ? x : (x && typeof x === 'object' ? Object.keys(x)[0] || '?' : '?')).join(' + ') || '?';
+      const exits = (Array.isArray(p.exits) ? p.exits : []).map(x => typeof x === 'string' ? x : (x && typeof x === 'object' ? Object.keys(x)[0] || '?' : '?')).join(' + ') || '?';
       document.getElementById('active-strat').textContent = `alternative_grid${candPart} · Entries [${entries}] · Exits [${exits}]`;
     } else {
       document.getElementById('active-strat').textContent = `legacy StrategyParams${candPart} · ${s.active_strategy || 'not configured'}`;

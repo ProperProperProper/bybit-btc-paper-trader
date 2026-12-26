@@ -8,6 +8,15 @@ cd "$PROJECT_ROOT"
 # checkout and the paper_bot binary name; this also catches instances started
 # through `cargo run` and release builds, while avoiding other projects.
 BOT_PATH="$PROJECT_ROOT/target/release/paper_bot"
+LAUNCHD_TARGET="gui/$(id -u)/com.bybit.btc-strategy-lab.paperbot"
+
+# If the LaunchAgent is loaded, rebuild and let launchctl restart it cleanly
+# instead of racing with KeepAlive.
+if command -v launchctl >/dev/null 2>&1 && launchctl print "$LAUNCHD_TARGET" >/dev/null 2>&1; then
+  cargo build --release --bin paper_bot
+  [ -x "$BOT_PATH" ] || { echo "paper_bot build did not produce $BOT_PATH" >&2; exit 1; }
+  exec launchctl kickstart -k "$LAUNCHD_TARGET"
+fi
 
 # Match only a process that actually runs this checkout's bot, not a shell,
 # debugger, build command, or wrapper that merely mentions the path.

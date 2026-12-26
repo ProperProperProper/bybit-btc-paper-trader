@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const STRATEGY_INTERVALS: [usize; 1] = [30];
+pub const STRATEGY_INTERVALS: [usize; 3] = [5, 15, 30];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -738,14 +738,14 @@ pub fn symbol_promoted_stats(_ticker: &str) -> (usize, f64, f64, f64, usize, f64
             stats.cum_pnl_usd,
         );
     }
-    (35, 0.0, 0.0, 0.0, 0, 0.0)
+    (tr_data::PRODUCTION_STRATEGY_INTERVAL_MINUTES, 0.0, 0.0, 0.0, 0, 0.0)
 }
 
 pub fn normalize_strategy_interval(interval: usize) -> usize {
     if STRATEGY_INTERVALS.contains(&interval) {
         interval
     } else {
-        35
+        tr_data::PRODUCTION_STRATEGY_INTERVAL_MINUTES
     }
 }
 

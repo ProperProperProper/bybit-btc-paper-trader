@@ -599,9 +599,15 @@ impl PaperTradingRunner {
                                     BotCommand::SetParams(mut params) => {
                                         // Hard rule: active strategy parameters must always be combined long+short.
                                         params.direction = crate::model::TradeDirection::Combined;
-                                        bot.active_params = params;
-                                        if let Err(e) = bot.persist_state() {
-                                            tracing::error!("Failed to persist paper parameters: {e:#}");
+                                        if let Err(err) = params.validate_for_execution() {
+                                            tracing::warn!("Rejected invalid paper parameters: {err}");
+                                            bot.status_message =
+                                                format!("Rejected invalid paper parameters: {err}");
+                                        } else {
+                                            bot.active_params = params;
+                                            if let Err(e) = bot.persist_state() {
+                                                tracing::error!("Failed to persist paper parameters: {e:#}");
+                                            }
                                         }
                                     }
                                     BotCommand::TriggerBacktest => {

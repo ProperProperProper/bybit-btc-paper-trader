@@ -75,38 +75,6 @@ pub enum MarketSessionPhase {
     PostSessionWindDown,
 }
 
-impl MarketSessionPhase {
-    pub fn badge_label(&self) -> &'static str {
-        match self {
-            Self::IdleOffSession => "🌙 IDLE (OFF-SESSION)",
-            Self::WakingPreSession => "🌅 WAKING UP (PRE-SESSION)",
-            Self::OpenSessionActive => "⚡ OPEN SESSION (ACTIVE)",
-            Self::PostSessionWindDown => "🌆 POST-SESSION (WIND-DOWN)",
-        }
-    }
-
-    pub fn description(&self) -> &'static str {
-        match self {
-            Self::IdleOffSession => "Off-session idle state.",
-            Self::WakingPreSession => {
-                "Pre-session warm-up: ingesting quotes and calculating risk state."
-            }
-            Self::OpenSessionActive => {
-                "Bybit BTCUSDT linear perpetual session active (11x isolated paper mode; fixed 35m candles)."
-            }
-            Self::PostSessionWindDown => "Post-session wind-down state.",
-        }
-    }
-
-    pub fn is_active_trading(&self) -> bool {
-        matches!(self, Self::OpenSessionActive)
-    }
-
-    pub fn is_idle(&self) -> bool {
-        matches!(self, Self::IdleOffSession)
-    }
-}
-
 fn default_stop_loss() -> f64 {
     0.1324
 }
@@ -568,15 +536,6 @@ pub struct BacktestResult {
 }
 
 impl BacktestResult {
-    /// Forced liquidation is a hard replay failure. A result that contains a
-    /// liquidation must never be promoted, even if later trades recover its
-    /// net return or reported drawdown.
-    pub fn contains_liquidation(&self) -> bool {
-        self.trades
-            .iter()
-            .any(|trade| trade.reason == "LIQUIDATION")
-    }
-
     /// Number of distinct entry campaigns. Partial exits are fills belonging
     /// to the same campaign and must not be reported as separate trades.
     pub fn entry_campaign_count(&self) -> usize {
@@ -1123,28 +1082,4 @@ pub fn merge_bar_series(existing: &[tr_core::Bar], incoming: &[tr_core::Bar]) ->
         map.insert(b.ts, *b);
     }
     map.into_values().collect()
-}
-
-pub fn aggregate_bars(bars: &[tr_core::Bar], interval_minutes: usize) -> Vec<tr_core::Bar> {
-    if interval_minutes <= 5 || bars.is_empty() {
-        return bars.to_vec();
-    }
-    let step_secs = (interval_minutes as i64) * 60;
-    let mut out: Vec<tr_core::Bar> = Vec::new();
-    for b in bars {
-        let bucket = (b.ts / step_secs) * step_secs;
-        if let Some(last) = out.last_mut()
-            && last.ts == bucket
-        {
-            last.high = last.high.max(b.high);
-            last.low = last.low.min(b.low);
-            last.close = b.close;
-            last.volume += b.volume;
-            continue;
-        }
-        let mut nb = *b;
-        nb.ts = bucket;
-        out.push(nb);
-    }
-    out
 }

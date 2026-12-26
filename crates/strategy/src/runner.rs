@@ -752,20 +752,6 @@ impl PaperTradingRunner {
         });
     }
 
-    /// Triggers a manual BTCUSDT data/strategy refresh.
-    pub fn trigger_discover_universe(&self) {
-        let _ = self.cmd_tx.send(BotCommand::DiscoverUniverse);
-    }
-
-    /// Triggers an immediate configured-interval backtest and optimization cycle.
-    pub fn trigger_backtest(&self) {
-        let _ = self.cmd_tx.send(BotCommand::TriggerBacktest);
-    }
-
-    pub fn promote_pending_staged(&self) {
-        let _ = self.cmd_tx.send(BotCommand::PromotePendingStaged);
-    }
-
     /// Triggers an immediate execution evaluation tick without waiting for the timer.
     pub fn force_tick(&self) {
         let _ = self.cmd_tx.send(BotCommand::ForceTick);

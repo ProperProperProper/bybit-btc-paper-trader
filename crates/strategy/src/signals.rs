@@ -15,10 +15,6 @@ pub fn minimum_profitable_tp_pct() -> f64 {
     (2.0 * tr_data::TAKER_FEE_RATE + 0.0004).max(0.0)
 }
 
-pub fn profitable_active_tp_pct(grid_ceiling_pct: f64) -> f64 {
-    grid_ceiling_pct.max(minimum_profitable_tp_pct())
-}
-
 /// Causal ATR14 from completed bars only. The last bar in `bars` is already
 /// closed when this function is called by paper and replay.
 pub fn completed_atr14(bars: &[Bar]) -> Option<f64> {
@@ -381,11 +377,6 @@ pub fn latest_candle_is_weak(candles: &[Bar]) -> bool {
         .is_none_or(|last| is_weak_candle(candles, last))
 }
 
-/// The registered entry vocabulary; every branch reads candles only through i.
-pub fn hypothesis_entry(candles: &[Bar], i: usize, p: &StrategyParams) -> bool {
-    hypothesis_entry_direction(candles, i, p, TradeDirection::Long)
-}
-
 /// Symmetric causal entry hypothesis. The short branch mirrors every long
 /// comparison and uses only bars through the completed signal candle `i`.
 pub fn hypothesis_entry_direction(
@@ -472,87 +463,6 @@ pub fn hypothesis_entry_direction(
         DonchianVolume => breakout && volume,
         EmaVolume => momentum && volume,
     }
-}
-
-/// Returns whether any of the supplied canonical entry families is active.
-/// Families are evaluated independently against the same causal candle and
-/// combined as a router signal; this does not imply multiple entries.
-pub fn hypothesis_router_entry_direction(
-    candles: &[Bar],
-    i: usize,
-    p: &StrategyParams,
-    families: &[crate::model::EntryFamily],
-    direction: TradeDirection,
-) -> bool {
-    families.iter().copied().any(|entry_family| {
-        let mut family_params = p.clone();
-        family_params.entry_family = entry_family;
-        hypothesis_entry_direction(candles, i, &family_params, direction)
-    })
-}
-
-/// Returns the winning family for one completed candle, using deterministic
-/// priority when multiple hypotheses agree.  All family evaluation is still
-/// delegated to `hypothesis_entry_direction`, so the router inherits its
-/// completed-bar and direction semantics.
-pub fn hypothesis_entry_router_direction(
-    candles: &[Bar],
-    i: usize,
-    base: &StrategyParams,
-    direction: TradeDirection,
-) -> Option<crate::model::EntryFamily> {
-    crate::model::FIVE_ENTRY_ROUTER_FAMILIES
-        .into_iter()
-        .find(|family| {
-            let mut params = base.clone();
-            params.entry_family = *family;
-            hypothesis_entry_direction(candles, i, &params, direction)
-        })
-}
-
-/// Router-backed signal evaluation for the legacy/canonical paper path.
-/// Alternative JEPA replay remains a separate canonical event stream.
-pub fn evaluate_router_signals(candles: &[Bar], params: &StrategyParams) -> Vec<StrategySignal> {
-    let params = params.validated_for_entry();
-    let lookback = params.donchian_lookback;
-    if candles.len() <= lookback {
-        return Vec::new();
-    }
-    (lookback..candles.len())
-        .filter_map(|i| {
-            let family = hypothesis_entry_router_direction(candles, i, &params, params.direction)?;
-            let bar = candles[i];
-            let ema_fast_val = ema(candles, i, params.entry_ema_fast);
-            let ema_slow_val = ema(candles, i, params.entry_ema_slow);
-            let uptrend = is_uptrend(bar.close, ema_fast_val, ema_slow_val);
-            let downtrend = is_downtrend(bar.close, ema_fast_val, ema_slow_val);
-            let long_signal = !downtrend
-                && matches!(params.direction, TradeDirection::Long | TradeDirection::Combined);
-            let short_signal = !uptrend
-                && matches!(
-                    params.direction,
-                    TradeDirection::Short | TradeDirection::Combined
-                );
-            if !long_signal && !short_signal {
-                return None;
-            }
-            Some(StrategySignal {
-                bar_time: bar.ts,
-                open: bar.open,
-                high: bar.high,
-                low: bar.low,
-                close: bar.close,
-                buy_signal: true,
-                close_signal: false,
-                long_signal,
-                short_signal,
-                reverse_signal: false,
-                exit_signal: false,
-                entry_strategy: format!("ROUTER_{family:?}"),
-                exit_mode: format!("{:?}", params.exit_model),
-            })
-        })
-        .collect()
 }
 
 /// Translates any UTC timestamp to US Eastern Time (ET), accurately switching between
@@ -652,18 +562,6 @@ pub fn evaluate_signals(candles: &[Bar], params: &StrategyParams) -> Vec<Strateg
     }
 
     signals
-}
-
-/// Evaluates the strategy signal for the latest completed candle.
-pub fn strategy_signal_latest(
-    candles: &[Bar],
-    params: &StrategyParams,
-) -> anyhow::Result<StrategySignal> {
-    let signals = evaluate_signals(candles, params);
-    signals
-        .into_iter()
-        .last()
-        .ok_or_else(|| anyhow::anyhow!("insufficient candles for breakout strategy"))
 }
 
 #[cfg(test)]

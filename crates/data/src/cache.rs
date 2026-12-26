@@ -7,7 +7,6 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use tr_core::{Bar, Timeframe};
 
-pub const FROZEN_24H_SNAPSHOT: &str = "bybit-btcusdt-24h-completed";
 
 pub struct BarCache {
     conn: Connection,
@@ -33,35 +32,6 @@ pub struct FundingEvent {
 /// callers should not make a strategy decision until this succeeds.
 #[cfg(not(target_arch = "wasm32"))]
 impl BarCache {
-    pub fn freeze_completed_24h(&mut self, bars: &[Bar]) -> Result<usize> {
-        let mut completed: Vec<Bar> = bars
-            .iter()
-            .copied()
-            .filter(|b| b.ts + 1800 <= chrono::Utc::now().timestamp())
-            .collect();
-        completed.sort_by_key(|b| b.ts);
-        let Some(last) = completed.last().map(|b| b.ts) else {
-            anyhow::bail!("no completed 30m bars")
-        };
-        let start = last - 86_400 + 1800;
-        completed.retain(|b| b.ts >= start && b.ts <= last);
-        anyhow::ensure!(!completed.is_empty(), "empty completed 24h snapshot");
-        let payload = serde_json::to_string(&completed)?;
-        let tx = self.conn.transaction()?;
-        tx.execute("CREATE TABLE IF NOT EXISTS frozen_snapshots (name TEXT PRIMARY KEY, end_ts INTEGER NOT NULL, payload TEXT NOT NULL)", [])?;
-        tx.execute("INSERT INTO frozen_snapshots(name,end_ts,payload) VALUES (?1,?2,?3) ON CONFLICT(name) DO UPDATE SET end_ts=excluded.end_ts,payload=excluded.payload", params![FROZEN_24H_SNAPSHOT, last, payload])?;
-        tx.commit()?;
-        Ok(completed.len())
-    }
-
-    pub fn load_frozen_24h(&self) -> Result<Vec<Bar>> {
-        let payload: String = self.conn.query_row(
-            "SELECT payload FROM frozen_snapshots WHERE name=?1",
-            [FROZEN_24H_SNAPSHOT],
-            |r| r.get(0),
-        )?;
-        Ok(serde_json::from_str(&payload)?)
-    }
     fn validate_btc_bar(tf: Timeframe, bar: &Bar) -> Result<()> {
         if !crate::bybit::is_production_timeframe(tf) {
             anyhow::bail!("BTCUSDT cache only accepts canonical 5m, 15m, or 30m bars");

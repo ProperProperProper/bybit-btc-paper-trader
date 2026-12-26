@@ -45,9 +45,6 @@ impl PaperOrderEngine {
         target_price: f64,
         ts: i64,
     ) {
-        // Do not let malformed research/runtime state create NaN, infinite, or
-        // non-positive exchange orders.  Callers normally validate these
-        // values, but the order engine is also used after state restoration.
         if !qty.is_finite()
             || qty <= 0.0
             || !stop_price.is_finite()
@@ -101,9 +98,7 @@ impl PaperOrderEngine {
     }
 
     /// Records one equal-size grid reduction and lowers both shared
-    /// reduce-only orders by the same filled quantity. The caller owns the
-    /// position ledger and should call `fill_stop` or `fill_tp1_signed` for
-    /// the final full close.
+    /// reduce-only orders by the same filled quantity.
     pub fn fill_grid_partial(&mut self, qty: f64, price: f64, ts: i64) {
         if qty <= 0.0 || !qty.is_finite() {
             return;
@@ -565,10 +560,6 @@ impl RiskTracker {
         Self::new_signed(TradeDirection::Long, symbol, entry_price, qty, params)
     }
 
-    pub fn new_short(symbol: String, entry_price: f64, qty: f64, params: StrategyParams) -> Self {
-        Self::new_signed(TradeDirection::Short, symbol, entry_price, qty, params)
-    }
-
     pub fn new_signed(
         direction: TradeDirection,
         symbol: String,
@@ -640,16 +631,6 @@ impl RiskTracker {
         None
     }
 
-    pub fn update_extreme(&mut self, price: f64) {
-        if !price.is_finite() || price <= 0.0 {
-            return;
-        }
-        self.peak_price = match self.direction {
-            TradeDirection::Long | TradeDirection::Combined => self.peak_price.max(price),
-            TradeDirection::Short => self.peak_price.min(price),
-        };
-    }
-
     /// Returns the executable underlying price for an intrabar risk trigger.
     /// The candle may continue past the trigger before it closes; using the
     /// close would introduce a directionally wrong fill, especially for
@@ -702,7 +683,13 @@ mod tests {
 
         // Short: entry 100_000 -> 70% TP at 97_200.0 (not 96_000.0)
         let mut short_tracker =
-            RiskTracker::new_short("BTCUSDT".into(), 100_000.0, 0.01, params);
+            RiskTracker::new_signed(
+                TradeDirection::Short,
+                "BTCUSDT".into(),
+                100_000.0,
+                0.01,
+                params,
+            );
         assert_eq!(short_tracker.evaluate_intrabar_exit(97_200.1), None);
         assert_eq!(
             short_tracker.evaluate_intrabar_exit(97_200.0),

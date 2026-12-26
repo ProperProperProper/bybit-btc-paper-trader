@@ -21,8 +21,7 @@ pub mod signals;
 pub mod storage;
 
 pub use bot::{
-    PaperAccountSnapshot, PaperChartState, PaperTradingBot, PortfolioCullReport,
-    load_paper_account_snapshot, load_paper_chart_state, publish_remote_alert,
+    PaperAccountSnapshot, PaperTradingBot, PortfolioCullReport, publish_remote_alert,
 };
 pub use canonical::{
     CAMPAIGN_THIRTY_FIVE_MINUTE_BARS, FinalState, ReplayRange, ReplayResult,
@@ -54,19 +53,11 @@ pub use model::{
 };
 pub use runner::{BotCommand, BotSnapshot, PaperTradingRunner};
 pub use signals::{
-    bars_in_downtrend, bars_in_uptrend, evaluate_router_signals, evaluate_signals,
-    get_market_session_phase, hypothesis_entry_router_direction, hypothesis_router_entry_direction,
-    is_downtrend, is_downtrend_at_bar, is_jepa_downtrend, is_jepa_uptrend, is_uptrend,
-    is_uptrend_at_bar, strategy_signal_latest, utc_to_us_eastern,
+    bars_in_downtrend, bars_in_uptrend, evaluate_signals, get_market_session_phase, is_downtrend,
+    is_jepa_downtrend, is_jepa_uptrend, is_uptrend, utc_to_us_eastern,
 };
 pub use storage::{
-    LiveExecutionFill, LivePositionRisk, LiveRecoverySnapshot, NewResearchTask, ResearchTask,
-    ResearchTaskStatus, claim_research_task, enqueue_research_task, finish_research_task,
-    latest_live_execution_fill_ts, load_latest_unified_directional_results,
     load_latest_unified_promoted, load_latest_unified_promoted_with_created_at,
-    load_live_execution_fills, load_live_position_risk, load_live_recovery_snapshot,
-    load_profitable_params, load_promoted_params, load_promoted_params_for_direction,
-    load_symbol_strategy, load_trading_system, load_unified_promoted_params,
-    save_live_execution_fills, save_live_position_risk, save_live_recovery_snapshot,
-    save_symbol_strategy, save_trading_system, symbol_slug,
+    load_symbol_strategy, load_trading_system, load_unified_promoted_params, save_symbol_strategy,
+    save_trading_system, symbol_slug,
 };

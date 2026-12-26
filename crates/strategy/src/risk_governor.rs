@@ -1,10 +1,9 @@
-//! Independent execution safety, uncertainty sizing, and counterfactual stress policy.
+//! Independent execution safety and uncertainty sizing policy.
 //!
 //! This module is deliberately independent of candidate ranking.  Weak
 //! candidates remain visible to research; the governor only controls whether
 //! an order may be sent and how much risk it may consume.
 
-use crate::model::{BacktestResult, MAX_FULL_WINDOW_DRAWDOWN_PCT};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -57,88 +56,4 @@ pub fn authorize_entry(input: GovernorInput) -> GovernorDecision {
             "authorized with uncertainty-adjusted size".into()
         },
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum StressDimension {
-    Costs,
-    Funding,
-    Slippage,
-    Spread,
-    Delay,
-    MissingCandles,
-    MarkDivergence,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CounterfactualStressReport {
-    pub passed: bool,
-    pub scenarios: Vec<(StressDimension, GovernorDecision)>,
-}
-
-/// Run execution counterfactuals independently of candidate qualification.
-/// The report is diagnostic and cannot make an unsafe candidate promotable.
-pub fn counterfactual_stress(input: GovernorInput) -> CounterfactualStressReport {
-    let scenarios = vec![
-        (StressDimension::Costs, authorize_entry(input)),
-        (
-            StressDimension::Funding,
-            authorize_entry(GovernorInput {
-                uncertainty: input.uncertainty + 0.05,
-                ..input
-            }),
-        ),
-        (
-            StressDimension::Slippage,
-            authorize_entry(GovernorInput {
-                spread_bps: input.spread_bps + 10.0,
-                ..input
-            }),
-        ),
-        (
-            StressDimension::Spread,
-            authorize_entry(GovernorInput {
-                spread_bps: input.spread_bps + 20.0,
-                ..input
-            }),
-        ),
-        (
-            StressDimension::Delay,
-            authorize_entry(GovernorInput {
-                data_delay_secs: input.data_delay_secs + 10,
-                ..input
-            }),
-        ),
-        (
-            StressDimension::MissingCandles,
-            authorize_entry(GovernorInput {
-                missing_candles: input.missing_candles.max(1),
-                ..input
-            }),
-        ),
-        (
-            StressDimension::MarkDivergence,
-            authorize_entry(GovernorInput {
-                mark_divergence_bps: input.mark_divergence_bps + 40.0,
-                ..input
-            }),
-        ),
-    ];
-    CounterfactualStressReport {
-        passed: scenarios.iter().all(|(_, d)| d.allowed),
-        scenarios,
-    }
-}
-
-/// Promotion remains a separate, hard evidence decision.
-pub fn promotion_safety(result: &BacktestResult, parity_ok: bool) -> bool {
-    parity_ok
-        && !result.contains_liquidation()
-        && result.max_drawdown.is_finite()
-        && result.max_drawdown < MAX_FULL_WINDOW_DRAWDOWN_PCT
-        && result.total_return_pct.is_finite()
-        && result.total_return_pct > 0.0
-        && result.profit_factor.is_finite()
-        && result.profit_factor >= 1.0
-        && result.total_trades > 0
 }

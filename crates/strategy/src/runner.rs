@@ -508,6 +508,7 @@ impl PaperTradingRunner {
                     // start the persistent Bybit websocket only once the
                     // runner's Tokio executor is live.
                     bot.start_persisted_market_feed();
+                    bot.ensure_paper_cache_seeded_for_all_timeframes().await;
                     let mut reconciliation_failed = false;
                     // Startup reconciliation must never hold the command loop
                     // hostage behind a network stall.  A timeout fails closed

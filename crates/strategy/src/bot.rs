@@ -626,6 +626,7 @@ pub struct PaperTradingBot {
     cached_backtester_winner: Option<BacktesterWinner>,
     last_hotload_candle_ts: Option<i64>,
     candles_since_hotload: u32,
+    paper_cache_seeded: bool,
     pub last_trade: Option<Trade>,
     pub trade_history: Vec<Trade>,
     pub last_alert: Option<SignalAlert>,
@@ -915,6 +916,7 @@ impl PaperTradingBot {
             cached_backtester_winner: None,
             last_hotload_candle_ts: None,
             candles_since_hotload: 0,
+            paper_cache_seeded: false,
             last_trade: None,
             trade_history: Vec::new(),
             last_alert: None,
@@ -1120,6 +1122,105 @@ impl PaperTradingBot {
             (None, None) => {}
         }
         Ok(())
+    }
+
+    /// Ensures `paper_bars.sqlite3` has at least `required_bars_for_tf(tf)` bars
+    /// for the given timeframe by first copying from the research cache (`bars.sqlite3`)
+    /// and then falling back to Bybit REST if still short.
+    pub(crate) async fn seed_paper_cache_for_tf(&self, tf: tr_core::Timeframe) {
+        let required = tr_data::required_bars_for_tf(tf).max(496);
+        let paper_path = runtime_dir(&self.config_root).join(PAPER_CACHE_FILENAME);
+        let research_path = runtime_dir(&self.config_root).join(RESEARCH_CACHE_FILENAME);
+
+        let mut current_count = tr_data::BarCache::open(&paper_path)
+            .ok()
+            .map(|cache| cache.bar_count(tr_data::BYBIT_SYMBOL, tf))
+            .unwrap_or(0);
+        if current_count >= required {
+            return;
+        }
+
+        // First try copying any missing bars from the research cache (`bars.sqlite3`).
+        if let Ok(research_cache) = tr_data::BarCache::open(&research_path)
+            && let Ok(research_bars) = research_cache.load(tr_data::BYBIT_SYMBOL, tf, 100_000)
+            && !research_bars.is_empty()
+            && let Ok(mut paper_cache) = tr_data::BarCache::open(&paper_path)
+        {
+            if let Err(error) = paper_cache.store_bybit_btc_for_tf(tf, &research_bars) {
+                tracing::warn!(
+                    %error,
+                    tf = tf.label(),
+                    "failed to copy research bars into paper_bars.sqlite3"
+                );
+            } else {
+                current_count = paper_cache.bar_count(tr_data::BYBIT_SYMBOL, tf);
+                tracing::info!(
+                    tf = tf.label(),
+                    copied = research_bars.len(),
+                    paper_count = current_count,
+                    required,
+                    "seeded paper_bars.sqlite3 from research cache"
+                );
+            }
+        }
+
+        if current_count >= required {
+            return;
+        }
+
+        // If still below the required count, fetch trailing historical candles from Bybit REST.
+        let rest_result = tokio::time::timeout(
+            Duration::from_secs(20),
+            self.bybit.fetch_recent_candles_for_tf_hard_timeout(
+                tf,
+                required,
+                Duration::from_secs(18),
+            ),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("Bybit REST seed timed out after 20s"))
+        .and_then(|res| res);
+
+        match rest_result {
+            Ok(rest_bars) if !rest_bars.is_empty() => {
+                if let Ok(mut paper_cache) = tr_data::BarCache::open(&paper_path) {
+                    if let Err(error) = paper_cache.store_bybit_btc_for_tf(tf, &rest_bars) {
+                        tracing::warn!(
+                            %error,
+                            tf = tf.label(),
+                            "failed to persist REST-seeded bars into paper_bars.sqlite3"
+                        );
+                    } else {
+                        let after_count = paper_cache.bar_count(tr_data::BYBIT_SYMBOL, tf);
+                        tracing::info!(
+                            tf = tf.label(),
+                            fetched = rest_bars.len(),
+                            paper_count = after_count,
+                            required,
+                            "seeded paper_bars.sqlite3 from Bybit REST"
+                        );
+                    }
+                }
+            }
+            Ok(_) => {
+                tracing::warn!(tf = tf.label(), "Bybit REST seed returned 0 bars");
+            }
+            Err(error) => {
+                tracing::warn!(%error, tf = tf.label(), "Bybit REST seed for paper_bars.sqlite3 failed");
+            }
+        }
+    }
+
+    /// Ensures `paper_bars.sqlite3` is seeded for all production timeframes (`5m`, `15m`, `30m`).
+    pub(crate) async fn ensure_paper_cache_seeded_for_all_timeframes(&mut self) {
+        for tf in [
+            tr_core::Timeframe::M5,
+            tr_core::Timeframe::M15,
+            tr_core::Timeframe::M30,
+        ] {
+            self.seed_paper_cache_for_tf(tf).await;
+        }
+        self.paper_cache_seeded = true;
     }
 
     async fn fetch_5m_bybit(&mut self, sym: &str, limit: usize, bypass_cooldown: bool) -> Vec<Bar> {
@@ -3145,6 +3246,10 @@ impl PaperTradingBot {
             return Ok(None);
         }
 
+        if !self.paper_cache_seeded {
+            self.ensure_paper_cache_seeded_for_all_timeframes().await;
+        }
+
         // Run the control-loop audit before market decisions.  A silent
         // worker, stale generator, corrupt data set, or broken JEPA state is
         // a recovery event, never a reason to trade on old evidence.
@@ -3479,6 +3584,16 @@ impl PaperTradingBot {
             // window is maintained by the ingestion scheduler above; asking
             // Bybit for the entire research window here coupled paper ticks
             // to historical repair and could leave live candles stale.
+            let active_tf = strategy_timeframe(self.active_interval);
+            let paper_count = tr_data::BarCache::open(
+                runtime_dir(&self.config_root).join(PAPER_CACHE_FILENAME),
+            )
+            .ok()
+            .map(|cache| cache.bar_count(&sym, active_tf))
+            .unwrap_or(0);
+            if paper_count < tr_data::required_bars_for_tf(active_tf).max(496) {
+                self.seed_paper_cache_for_tf(active_tf).await;
+            }
             let bars_5m = self
                 .fetch_5m_bybit_from_cache(&sym, 10, false, PAPER_CACHE_FILENAME)
                 .await;
@@ -4874,6 +4989,8 @@ impl PaperTradingBot {
                         self.active_interval = normalize_strategy_interval(candidate.interval);
                         if self.active_interval != prev_interval {
                             self.candle_history.remove(&self.active_symbol);
+                            let new_tf = strategy_timeframe(self.active_interval);
+                            self.seed_paper_cache_for_tf(new_tf).await;
                         }
                         self.active_params = candidate.params.clone();
                         self.active_alternative_params =

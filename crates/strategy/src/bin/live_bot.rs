@@ -317,6 +317,17 @@ fn should_block_opening_weak_candle(snapshot: &tr_strategy::BotSnapshot) -> bool
     snapshot.jepa_regime.as_ref().is_some_and(|r| r.weak_candle)
 }
 
+/// Defense-in-depth climax/exhaustion gate for `live_bot`: returns `true` when
+/// the JEPA regime snapshot flags the latest candle as a climax exhaustion spike
+/// (`climax_exhaustion == true`). Used only on opening / flip-open / scale-in
+/// paths; reduce-only closes are NEVER blocked.
+fn should_block_opening_climax_exhaustion(snapshot: &tr_strategy::BotSnapshot) -> bool {
+    snapshot
+        .jepa_regime
+        .as_ref()
+        .is_some_and(|r| r.climax_exhaustion)
+}
+
 fn desired_position_from_snapshot(snap: &tr_strategy::BotSnapshot) -> Result<Option<(bool, f64, f64)>, String> {
     let Some(pos) = snap.positions.get(BYBIT_SYMBOL).filter(|p| p.qty > 0.0) else {
         return Ok(None);
@@ -779,6 +790,19 @@ async fn sync_and_reconcile_once(
                 );
                 return;
             }
+            if should_block_opening_climax_exhaustion(&snap) {
+                eprintln!("[live_bot BLOCKED_CLIMAX_EXHAUSTION] Refused STRATEGY_ENTRY on climax exhaustion candle");
+                append_audit_event(
+                    config_root,
+                    "BLOCKED_CLIMAX_EXHAUSTION",
+                    serde_json::json!({
+                        "reason": "STRATEGY_ENTRY",
+                        "want_qty": want_qty,
+                        "jepa_regime": snap.jepa_regime.as_ref().map(|r| r.regime.as_str()),
+                    }),
+                );
+                return;
+            }
             let target_qty = compute_live_target_qty(
                 wallet_balance,
                 leverage,
@@ -916,6 +940,19 @@ async fn sync_and_reconcile_once(
                     );
                     return;
                 }
+                if should_block_opening_climax_exhaustion(&snap) {
+                    eprintln!("[live_bot BLOCKED_CLIMAX_EXHAUSTION] Refused STRATEGY_FLIP_OPEN on climax exhaustion candle");
+                    append_audit_event(
+                        config_root,
+                        "BLOCKED_CLIMAX_EXHAUSTION",
+                        serde_json::json!({
+                            "reason": "STRATEGY_FLIP_OPEN",
+                            "want_qty": want_qty,
+                            "jepa_regime": snap.jepa_regime.as_ref().map(|r| r.regime.as_str()),
+                        }),
+                    );
+                    return;
+                }
                 let target_qty = compute_live_target_qty(
                     wallet_balance,
                     leverage,
@@ -1021,6 +1058,18 @@ async fn sync_and_reconcile_once(
                             append_audit_event(
                                 config_root,
                                 "BLOCKED_WEAK_CANDLE",
+                                serde_json::json!({
+                                    "reason": "STRATEGY_SCALE_IN",
+                                    "delta_btc": (delta_lots as f64) / 1000.0,
+                                    "jepa_regime": snap.jepa_regime.as_ref().map(|r| r.regime.as_str()),
+                                }),
+                            );
+                            false
+                        } else if should_block_opening_climax_exhaustion(&snap) {
+                            eprintln!("[live_bot BLOCKED_CLIMAX_EXHAUSTION] Refused STRATEGY_SCALE_IN on climax exhaustion candle");
+                            append_audit_event(
+                                config_root,
+                                "BLOCKED_CLIMAX_EXHAUSTION",
                                 serde_json::json!({
                                     "reason": "STRATEGY_SCALE_IN",
                                     "delta_btc": (delta_lots as f64) / 1000.0,
@@ -1601,6 +1650,29 @@ mod tests {
             ..Default::default()
         });
         assert!(should_block_opening_weak_candle(&snap));
+    }
+
+    #[test]
+    fn live_bot_blocks_opening_on_climax_exhaustion() {
+        let mut snap = make_snapshot_with_position(TradeDirection::Long, 0.01);
+
+        // None -> allowed
+        snap.jepa_regime = None;
+        assert!(!should_block_opening_climax_exhaustion(&snap));
+
+        // climax_exhaustion == false -> allowed
+        snap.jepa_regime = Some(tr_strategy::jepa_regime::JepaRegimeSnapshot {
+            climax_exhaustion: false,
+            ..Default::default()
+        });
+        assert!(!should_block_opening_climax_exhaustion(&snap));
+
+        // climax_exhaustion == true -> blocked
+        snap.jepa_regime = Some(tr_strategy::jepa_regime::JepaRegimeSnapshot {
+            climax_exhaustion: true,
+            ..Default::default()
+        });
+        assert!(should_block_opening_climax_exhaustion(&snap));
     }
 
     #[test]

@@ -171,6 +171,7 @@ pub struct CandleConvictionAssessment {
     pub score: f64,
     pub adaptive_floor: f64,
     pub is_weak: bool,
+    pub is_climax_exhaustion: bool,
     pub body_ratio: f64,
     pub clv_strength: f64,
     pub range_atr: f64,
@@ -272,6 +273,7 @@ pub fn assess_candle_conviction(
             score: 0.0,
             adaptive_floor: BASE_WEAK_QUANTILE,
             is_weak: true,
+            is_climax_exhaustion: false,
             body_ratio: 0.0,
             clv_strength: 0.0,
             range_atr: 0.0,
@@ -287,6 +289,7 @@ pub fn assess_candle_conviction(
             score: 0.0,
             adaptive_floor: BASE_WEAK_QUANTILE,
             is_weak: true,
+            is_climax_exhaustion: false,
             body_ratio: 0.0,
             clv_strength: 0.0,
             range_atr: 0.0,
@@ -304,6 +307,7 @@ pub fn assess_candle_conviction(
             score: 0.0,
             adaptive_floor: BASE_WEAK_QUANTILE,
             is_weak: true,
+            is_climax_exhaustion: false,
             body_ratio: 0.0,
             clv_strength: 0.0,
             range_atr: 0.0,
@@ -352,10 +356,13 @@ pub fn assess_candle_conviction(
     };
 
     let is_weak = score + 1e-9 < adaptive_floor;
+    let is_climax_exhaustion =
+        hist_len >= 12 && regime_tightening >= 0.0 && p_ratr >= 0.90 && range_atr >= 1.8;
     CandleConvictionAssessment {
         score,
         adaptive_floor,
         is_weak,
+        is_climax_exhaustion,
         body_ratio,
         clv_strength,
         range_atr,
@@ -375,6 +382,20 @@ pub fn latest_candle_is_weak(candles: &[Bar]) -> bool {
         .len()
         .checked_sub(1)
         .is_none_or(|last| is_weak_candle(candles, last))
+}
+
+/// Returns `true` when bar `i` is a climax / exhaustion spike candle that should
+/// NOT trigger a new LONG or SHORT entry in non-trending regimes.
+pub fn is_climax_exhaustion_candle(candles: &[Bar], i: usize) -> bool {
+    assess_candle_conviction(candles, i, 0.0).is_climax_exhaustion
+}
+
+/// Returns `true` when the latest completed candle is a climax / exhaustion candle.
+pub fn latest_candle_is_climax_exhaustion(candles: &[Bar]) -> bool {
+    candles
+        .len()
+        .checked_sub(1)
+        .is_some_and(|last| is_climax_exhaustion_candle(candles, last))
 }
 
 /// Symmetric causal entry hypothesis. The short branch mirrors every long

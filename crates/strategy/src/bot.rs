@@ -3538,6 +3538,74 @@ impl PaperTradingBot {
                 }
             }
 
+            // Hard CLIMAX / EXHAUSTION gate across ALL signal sources (both LONG and SHORT).
+            let is_climax_exhaustion = self.jepa_regime.as_ref().map_or_else(
+                || crate::signals::latest_candle_is_climax_exhaustion(trend_bars),
+                |r| r.climax_exhaustion,
+            );
+            let jepa_climax_exhaustion = self
+                .jepa_regime
+                .as_ref()
+                .is_some_and(|r| r.climax_exhaustion);
+            if is_climax_exhaustion {
+                if let Some(sig) = alternative_signal.as_mut()
+                    && (sig.long_signal || sig.short_signal)
+                {
+                    let dir_label = if sig.long_signal && sig.short_signal {
+                        "COMBINED"
+                    } else if sig.short_signal {
+                        "SHORT"
+                    } else {
+                        "LONG"
+                    };
+                    sig.buy_signal = false;
+                    sig.long_signal = false;
+                    sig.short_signal = false;
+                    tracing::warn!(
+                        symbol = %sym,
+                        strategy = %sig.entry_strategy,
+                        is_climax_exhaustion,
+                        jepa_climax_exhaustion,
+                        "BLOCKED_CLIMAX_EXHAUSTION: suppressed entry signal on climax exhaustion candle"
+                    );
+                    self.record_execution_block(
+                        &sym,
+                        dir_label,
+                        "ENTRY",
+                        "CLIMAX_EXHAUSTION_GATE",
+                        "BLOCKED_CLIMAX_EXHAUSTION",
+                    );
+                }
+                if let Some(sig) = latest_long_signal.as_mut()
+                    && (sig.long_signal || sig.short_signal)
+                {
+                    let dir_label = if sig.long_signal && sig.short_signal {
+                        "COMBINED"
+                    } else if sig.short_signal {
+                        "SHORT"
+                    } else {
+                        "LONG"
+                    };
+                    sig.buy_signal = false;
+                    sig.long_signal = false;
+                    sig.short_signal = false;
+                    tracing::warn!(
+                        symbol = %sym,
+                        strategy = %sig.entry_strategy,
+                        is_climax_exhaustion,
+                        jepa_climax_exhaustion,
+                        "BLOCKED_CLIMAX_EXHAUSTION: suppressed legacy entry signal on climax exhaustion candle"
+                    );
+                    self.record_execution_block(
+                        &sym,
+                        dir_label,
+                        "ENTRY",
+                        "CLIMAX_EXHAUSTION_GATE",
+                        "BLOCKED_CLIMAX_EXHAUSTION",
+                    );
+                }
+            }
+
             let direction_mode =
                 PaperDirectionMode::from_mode_and_params(&configured_mode, &long_params);
             let entry_signal =
@@ -4064,6 +4132,28 @@ impl PaperTradingBot {
                         "ENTRY",
                         "WEAK_CANDLE_GATE",
                         "BLOCKED_WEAK_CANDLE",
+                    );
+                    self.pending_entries.remove(&sym);
+                    let _ = self.persist_state();
+                    continue;
+                }
+                let pending_climax_exhaustion = self.jepa_regime.as_ref().map_or_else(
+                    || crate::signals::latest_candle_is_climax_exhaustion(&rolling_signal_bars),
+                    |r| r.climax_exhaustion,
+                );
+                if pending_climax_exhaustion {
+                    let dir_label = if is_short_mode { "SHORT" } else { "LONG" };
+                    tracing::warn!(
+                        symbol = %sym,
+                        direction = dir_label,
+                        "BLOCKED_CLIMAX_EXHAUSTION: cancelled pending entry on climax exhaustion candle"
+                    );
+                    self.record_execution_block(
+                        &sym,
+                        dir_label,
+                        "ENTRY",
+                        "CLIMAX_EXHAUSTION_GATE",
+                        "BLOCKED_CLIMAX_EXHAUSTION",
                     );
                     self.pending_entries.remove(&sym);
                     let _ = self.persist_state();

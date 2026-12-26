@@ -14,6 +14,8 @@ pub struct JepaRegimeSnapshot {
     #[serde(default)]
     pub weak_candle: bool,
     #[serde(default)]
+    pub climax_exhaustion: bool,
+    #[serde(default)]
     pub candle_conviction_score: f64,
     #[serde(default)]
     pub adaptive_conviction_floor: f64,
@@ -32,6 +34,7 @@ impl Default for JepaRegimeSnapshot {
             anomaly_alert: false,
             prediction_error: 0.0,
             weak_candle: false,
+            climax_exhaustion: false,
             candle_conviction_score: 0.0,
             adaptive_conviction_floor: 0.0,
             candle_body_ratio: 0.0,
@@ -201,6 +204,7 @@ pub fn evaluate_jepa_regime(bars: &[Bar]) -> Option<JepaRegimeSnapshot> {
         anomaly_alert,
         prediction_error: (last_err * 1000.0).round() / 1000.0,
         weak_candle: conviction.is_weak,
+        climax_exhaustion: conviction.is_climax_exhaustion,
         candle_conviction_score: (conviction.score * 1000.0).round() / 1000.0,
         adaptive_conviction_floor: (conviction.adaptive_floor * 1000.0).round() / 1000.0,
         candle_body_ratio: (conviction.body_ratio * 1000.0).round() / 1000.0,

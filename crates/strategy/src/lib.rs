@@ -12,6 +12,7 @@ pub mod canonical;
 pub mod exits;
 pub mod governor;
 pub mod isolated_margin;
+pub mod jepa_playbook;
 pub mod jepa_regime;
 pub mod model;
 pub mod risk_governor;

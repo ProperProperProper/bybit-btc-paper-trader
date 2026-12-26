@@ -544,6 +544,8 @@ pub struct PaperTradingBot {
     /// Latest validated Bybit bid mark used by paper execution and risk views.
     pub latest_mark_price: Option<f64>,
     pub jepa_regime: Option<crate::jepa_regime::JepaRegimeSnapshot>,
+    cached_jepa_playbook: Option<crate::jepa_playbook::JepaRegimePlaybook>,
+    cached_jepa_playbook_mtime: Option<std::time::SystemTime>,
     paper_balance_override: Option<f64>,
     pub live_bybit_balance: Option<f64>,
     cached_backtester_winner: Option<BacktesterWinner>,
@@ -795,6 +797,8 @@ impl PaperTradingBot {
             paper_balance: DEFAULT_TESTING_BALANCE,
             latest_mark_price: None,
             jepa_regime: None,
+            cached_jepa_playbook: None,
+            cached_jepa_playbook_mtime: None,
             paper_balance_override: None,
             live_bybit_balance: None,
             cached_backtester_winner: None,
@@ -883,6 +887,33 @@ impl PaperTradingBot {
         }
         bot.start_persisted_market_feed();
         bot
+    }
+
+    /// Reloads `jepa_regime_playbook.json` from `tr_data::runtime_dir()` when its mtime changes,
+    /// and returns the current JEPA regime label if the playbook recommends `STAND_DOWN`.
+    fn active_jepa_playbook_stand_down_regime(&mut self) -> Option<String> {
+        let regime = self.jepa_regime.as_ref()?.regime.as_str();
+        let path = tr_data::runtime_dir().join("jepa_regime_playbook.json");
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        match mtime {
+            Some(current_mtime) => {
+                if self.cached_jepa_playbook_mtime != Some(current_mtime) {
+                    self.cached_jepa_playbook =
+                        crate::jepa_playbook::load_jepa_regime_playbook(&path);
+                    self.cached_jepa_playbook_mtime = Some(current_mtime);
+                }
+            }
+            None => {
+                self.cached_jepa_playbook = None;
+                self.cached_jepa_playbook_mtime = None;
+            }
+        }
+        let playbook = self.cached_jepa_playbook.as_ref()?;
+        if playbook.is_stand_down(regime) {
+            Some(regime.to_string())
+        } else {
+            None
+        }
     }
 
     /// Starts the persistent Bybit public feed when a Tokio runtime is
@@ -3606,6 +3637,64 @@ impl PaperTradingBot {
                 }
             }
 
+            // Hard JEPA Regime Playbook STAND_DOWN gate across ALL signal sources (both LONG and SHORT).
+            if let Some(stand_down_regime) = self.active_jepa_playbook_stand_down_regime() {
+                if let Some(sig) = alternative_signal.as_mut()
+                    && (sig.long_signal || sig.short_signal)
+                {
+                    let dir_label = if sig.long_signal && sig.short_signal {
+                        "COMBINED"
+                    } else if sig.short_signal {
+                        "SHORT"
+                    } else {
+                        "LONG"
+                    };
+                    sig.buy_signal = false;
+                    sig.long_signal = false;
+                    sig.short_signal = false;
+                    tracing::warn!(
+                        symbol = %sym,
+                        strategy = %sig.entry_strategy,
+                        regime = %stand_down_regime,
+                        "BLOCKED_REGIME_STAND_DOWN: suppressed entry signal per JEPA regime playbook"
+                    );
+                    self.record_execution_block(
+                        &sym,
+                        dir_label,
+                        "ENTRY",
+                        "JEPA_PLAYBOOK_GATE",
+                        "BLOCKED_REGIME_STAND_DOWN",
+                    );
+                }
+                if let Some(sig) = latest_long_signal.as_mut()
+                    && (sig.long_signal || sig.short_signal)
+                {
+                    let dir_label = if sig.long_signal && sig.short_signal {
+                        "COMBINED"
+                    } else if sig.short_signal {
+                        "SHORT"
+                    } else {
+                        "LONG"
+                    };
+                    sig.buy_signal = false;
+                    sig.long_signal = false;
+                    sig.short_signal = false;
+                    tracing::warn!(
+                        symbol = %sym,
+                        strategy = %sig.entry_strategy,
+                        regime = %stand_down_regime,
+                        "BLOCKED_REGIME_STAND_DOWN: suppressed legacy entry signal per JEPA regime playbook"
+                    );
+                    self.record_execution_block(
+                        &sym,
+                        dir_label,
+                        "ENTRY",
+                        "JEPA_PLAYBOOK_GATE",
+                        "BLOCKED_REGIME_STAND_DOWN",
+                    );
+                }
+            }
+
             let direction_mode =
                 PaperDirectionMode::from_mode_and_params(&configured_mode, &long_params);
             let entry_signal =
@@ -4154,6 +4243,25 @@ impl PaperTradingBot {
                         "ENTRY",
                         "CLIMAX_EXHAUSTION_GATE",
                         "BLOCKED_CLIMAX_EXHAUSTION",
+                    );
+                    self.pending_entries.remove(&sym);
+                    let _ = self.persist_state();
+                    continue;
+                }
+                if let Some(stand_down_regime) = self.active_jepa_playbook_stand_down_regime() {
+                    let dir_label = if is_short_mode { "SHORT" } else { "LONG" };
+                    tracing::warn!(
+                        symbol = %sym,
+                        direction = dir_label,
+                        regime = %stand_down_regime,
+                        "BLOCKED_REGIME_STAND_DOWN: cancelled pending entry per JEPA regime playbook"
+                    );
+                    self.record_execution_block(
+                        &sym,
+                        dir_label,
+                        "ENTRY",
+                        "JEPA_PLAYBOOK_GATE",
+                        "BLOCKED_REGIME_STAND_DOWN",
                     );
                     self.pending_entries.remove(&sym);
                     let _ = self.persist_state();
